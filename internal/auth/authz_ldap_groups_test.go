@@ -101,7 +101,10 @@ func TestGroupLookupGroups(t *testing.T) {
 			}}, nil
 		})
 
-		g := NewGroupLookup(testServerInfo(), AuthErrorHandlers{})
+		// The prefix names the directory's own domain, so the lookup goes on.
+		info := testServerInfo()
+		info.Domains = []string{"EXAMPLE"}
+		g := NewGroupLookup(info, AuthErrorHandlers{})
 		defer g.Close()
 
 		// A token-derived username carries the same NetBIOS prefix and casing
@@ -388,7 +391,7 @@ func TestGroupLookupGroups(t *testing.T) {
 
 		// Calls the pool logic directly: Groups' own pre-flight ctx.Err()
 		// check would otherwise short-circuit before this path is reached.
-		if _, err := g.directory(ctx, "testuser"); !errors.Is(err, context.Canceled) {
+		if _, err := g.directory(ctx, "", "testuser"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("groups() error = %v, want context.Canceled", err)
 		}
 	})
@@ -419,7 +422,7 @@ func TestGroupLookupGroups(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		if _, err := g.directory(ctx, "testuser"); !errors.Is(err, context.Canceled) {
+		if _, err := g.directory(ctx, "", "testuser"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("groups() error = %v, want context.Canceled", err)
 		}
 		if n := dials.Load(); n != 1 {
@@ -556,7 +559,7 @@ func TestGroupLookupCloseDuringInFlightLookupClosesConnection(t *testing.T) {
 
 	backgroundDone := make(chan struct{})
 	go func() {
-		g.directory(context.Background(), "testuser")
+		g.directory(context.Background(), "", "testuser")
 		close(backgroundDone)
 	}()
 	<-dialed // the lookup has dialed and is now blocked inside Search.

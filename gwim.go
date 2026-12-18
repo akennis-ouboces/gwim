@@ -43,6 +43,11 @@ type AuthErrorHandlers = iauth.AuthErrorHandlers
 
 // User returns the authenticated username from the request context.
 // The second return value is false if no user has been set.
+//
+// The name carries no domain: CORP\alice, PARTNER\alice and a local account
+// WEBSRV01\alice all yield "alice". Unless WithAllowedDomains limits who can
+// authenticate, check UserDomain too before treating the name as one of your
+// own accounts.
 func User(r *http.Request) (string, bool) {
 	username, ok := r.Context().Value(iauth.ContextKeyUsername).(string)
 	if !ok || username == "" {
@@ -75,7 +80,9 @@ func UserDomain(r *http.Request) (string, bool) {
 
 // SetUserDomain injects the user's domain into the request context,
 // lower-casing it. Use it together with SetUser when resuming a session so
-// that UserDomain keeps working on resumed requests.
+// that UserDomain keeps working on resumed requests, and so that the LDAP
+// middleware can still tell a user of your domain from a same-named user of
+// another one.
 func SetUserDomain(r *http.Request, domain string) *http.Request {
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserDomain, strings.ToLower(domain))
 	return r.WithContext(ctx)
@@ -222,9 +229,9 @@ const (
 // request for which the certificate is not known is refused, never
 // authenticated unbound.
 //
-// Browsers on Windows send the binding. A client that authenticates through
-// SSPI without supplying one - including this package's own
-// NewNegotiateTransport on its Kerberos path - is refused in both
+// Browsers on Windows send the binding, and so does this package's own
+// NewNegotiateTransport on its default base transport. A client that
+// authenticates through SSPI without supplying one is refused in both
 // ChannelBindingWhenSupported and ChannelBindingRequired.
 func WithChannelBinding(mode ChannelBindingMode) SSPIOption {
 	return func(c *sspiConfig) {
@@ -296,6 +303,7 @@ type ldapConfig struct {
 	userAttrs     []string
 	rejectUnknown bool
 	maxLookups    int
+	domains       []string
 	errHandlers   AuthErrorHandlers
 }
 
@@ -423,6 +431,28 @@ func WithLDAPMaxConcurrentLookups(n int) LDAPOption {
 	}
 }
 
+// WithLDAPDomains names the domain whose accounts the directory holds, by both
+// of the names clients report for it: the DNS name a Kerberos realm uses
+// ("corp.example.com") and the NetBIOS name NTLM uses ("CORP"). Compared
+// case-insensitively.
+//
+// The LDAP middleware looks users up by account name alone, so it checks the
+// domain the user authenticated from first: a user of any other domain - a
+// trusted domain, or a local account on the server - is treated as unknown to
+// the directory (no groups, or refused under WithLDAPRejectUnknownUsers)
+// instead of being given the groups of a same-named account of yours. Groups
+// applies the same check to a domain-qualified username.
+//
+// Without this option the names are discovered from the directory on first
+// use: the DNS name from the DC= components of the users DN, and the NetBIOS
+// name from the domain's crossRef object. Set it when that discovery cannot
+// work, or to skip it.
+func WithLDAPDomains(domains ...string) LDAPOption {
+	return func(c *ldapConfig) {
+		c.domains = append(c.domains, domains...)
+	}
+}
+
 // LDAPProvider enriches an authenticated request's context with the user's
 // Active Directory group memberships, and with any attributes named by
 // WithLDAPUserAttributes. Create one with NewLDAPProvider, then register its
@@ -470,6 +500,7 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 		UserAttributes:       cfg.userAttrs,
 		RejectUnknownUsers:   cfg.rejectUnknown,
 		MaxConcurrentLookups: cfg.maxLookups,
+		Domains:              cfg.domains,
 	}
 
 	if err := iauth.ValidateLDAP(ldapServerInfo); err != nil {
@@ -495,7 +526,9 @@ func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
 // a username recovered from a token, for example. username is normalized the
 // same way the authentication middleware normalizes it (stripping a DOMAIN\
 // prefix or @REALM suffix and lowercasing), so a token-derived username works
-// the same here as it does through Middleware.
+// the same here as it does through Middleware. As in Middleware, a username
+// qualified with a domain other than the directory's (see WithLDAPDomains)
+// yields ErrUserNotFound; pass the qualified name whenever you have it.
 //
 // A failure wraps one of ErrLDAPConnection, ErrLDAPLookup, or ErrUserNotFound;
 // classify with errors.Is. The distinction matters: the first two mean the
@@ -514,6 +547,38 @@ func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
 // abandoned calls does not pile unbounded connections onto the directory.
 func (p *LDAPProvider) Groups(ctx context.Context, username string) ([]string, error) {
 	return p.lookup.Groups(ctx, username)
+}
+
+// GSSAPIClient is the client side of a SASL GSSAPI (Kerberos) bind made as the
+// account this process runs as - the bind LDAPProvider performs on its own
+// connections. Hand one to a protocol library to authenticate a connection you
+// opened yourself; no password is involved. Its method set matches the
+// GSSAPIClient interface of github.com/go-ldap/ldap/v3:
+//
+//	conn, err := ldap.DialURL("ldaps://dc01.corp.local:636")
+//	...
+//	state, _ := conn.TLSConnectionState()
+//	client, err := gwim.NewGSSAPIClient(state)
+//	...
+//	err = conn.GSSAPIBind(client, "ldap/dc01.corp.local", "")
+//
+// A client serves one bind at a time and is not safe for concurrent use. The
+// protocol library releases its resources when the bind ends, by calling
+// DeleteSecContext; call that yourself only for a client you never bind with
+// after InitSecContext has run.
+type GSSAPIClient = iauth.GSSAPIClient
+
+// NewGSSAPIClient returns a GSSAPIClient whose bind is tied to the TLS
+// connection described by state: the tokens carry that connection's server
+// certificate as a channel binding, so a server that enforces channel binding
+// accepts them and they are useless on any other connection. Pass the state
+// of the very connection the bind will be sent on.
+//
+// The client negotiates no SASL security layer and leaves protecting the
+// session to TLS, so a state with no server certificate - a connection that
+// is not TLS - is refused.
+func NewGSSAPIClient(state tls.ConnectionState) (*GSSAPIClient, error) {
+	return iauth.NewGSSAPIClient(state)
 }
 
 // --- Outbound authentication transports ---
@@ -606,6 +671,13 @@ func ntlmCompatibleTransport() *http.Transport {
 // If the server returns a mutual authentication token it is verified and a
 // failure aborts the request. A response without one is accepted, so the
 // server's identity rests on TLS certificate validation; do not disable it.
+//
+// Over https each authentication is bound to the TLS connection it is sent on
+// (channel binding), which servers enforcing Extended Protection for
+// Authentication require and which keeps the token from being relayed over
+// another connection. The Kerberos token is bound only when the base transport
+// is an *http.Transport - the default, or one passed to
+// WithClientBaseTransport. Behind any other RoundTripper it is sent unbound.
 //
 // Pass WithNTLMFallback to also attempt NTLM-within-SPNEGO when the server
 // rejects Kerberos with a bare 401. This matches browser behaviour and is

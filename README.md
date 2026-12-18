@@ -148,7 +148,7 @@ router.Use(sspiProvider.Middleware)
 | `WithAllowedDomains(domains ...string)` | Only accept clients from the listed domains (case-insensitive); anyone else gets `403 Forbidden`. Kerberos reports the realm as a DNS name (`CORP.EXAMPLE.COM`) and NTLM reports the NetBIOS name (`CORP`), so list both forms. |
 
 > [!WARNING]
-> **`User` returns the account name without its domain.** Windows accepts a client from any domain the server trusts — another domain in the forest, an externally trusted domain, or a local account on the server itself — so `CORP\alice`, `PARTNER\alice` and `WEBSRV01\alice` all arrive as `alice`, and the LDAP provider then looks up whichever `alice` lives under your users DN. Unless your server can only ever see one domain, pass `WithAllowedDomains` (or check `UserDomain` yourself):
+> **`User` returns the account name without its domain.** Windows accepts a client from any domain the server trusts — another domain in the forest, an externally trusted domain, or a local account on the server itself — so `CORP\alice`, `PARTNER\alice` and `WEBSRV01\alice` all arrive as `alice`. The LDAP provider checks the domain before it looks the name up (see `WithLDAPDomains`), but your own code that trusts `User` alone does not. Unless your server can only ever see one domain, pass `WithAllowedDomains` (or check `UserDomain` yourself):
 >
 > ```go
 > sspiProvider, err := gwim.NewSSPIProvider(
@@ -203,7 +203,7 @@ Things to know before turning it on:
 
 - **TLS must terminate in this process.** Behind a TLS-terminating proxy or load balancer the client is bound to the proxy's certificate and every login fails.
 - **It fails closed.** With a mode other than `ChannelBindingOff`, a request whose connection has no recorded certificate (plain HTTP, or `ConfigureChannelBinding` not called) is refused.
-- **Clients must send the binding.** Browsers on Windows do. A program that authenticates through SSPI without supplying one is refused in *both* modes, because Windows marks its tokens as coming from a binding-capable client. That includes this package's own `NewNegotiateTransport` on its Kerberos path (its NTLM fallback does send the binding).
+- **Clients must send the binding.** Browsers on Windows do. A program that authenticates through SSPI without supplying one is refused in *both* modes, because Windows marks its tokens as coming from a binding-capable client. This package's own `NewNegotiateTransport` sends it, as long as its base transport is an `*http.Transport` (see [channel binding on the client](#authenticated-http-client-channel-binding)).
 - **Verification status.** NTLM enforcement is covered by an automated test against real SSPI over real TLS. The Kerberos path uses the same mechanism but has not been exercised against a domain controller; test it in your environment before relying on it.
 
 ### LDAP Group Authorization
@@ -250,6 +250,7 @@ router.Use(ldapProvider.Middleware)
 | `WithLDAPUserAttributes(attrs ...string)` | Also read these AD attributes for the user (e.g. `"mail"`, `"displayName"`) on the same search as group resolution — no extra round trip. Exposed via `UserAttributes` / `UserAttribute` / `UserMail` |
 | `WithLDAPMaxConcurrentLookups(n int)` | Maximum directory lookups in progress at once, across `Middleware` and `Groups` (default: `DefaultLdapMaxConcurrentLookups`, 32). Lookups over the limit wait for a free slot until their context ends. `0` removes the cap |
 | `WithLDAPRejectUnknownUsers()` | Refuse (`403` by default, via `OnUserNotFound`) a user the directory does not know under the users DN, has disabled, or finds ambiguous, instead of passing the request on with no groups. Use it when every authenticated user is treated as authorized |
+| `WithLDAPDomains(domains ...string)` | The domain the directory holds accounts for, by both names (`"CORP"`, `"corp.example.com"`). A user who authenticated from any other domain is treated as unknown to the directory - no groups, or refused under `WithLDAPRejectUnknownUsers` - instead of getting the groups of a same-named account of yours. When omitted, both names are discovered from the directory on first use (DNS name from the users DN, NetBIOS name from the domain's `crossRef`) |
 | `WithLDAPErrorHandlers(h AuthErrorHandlers)` | Override default error responses |
 
 **Lifecycle:** Call `ldapProvider.Close()` on server shutdown to drain the connection pool and release Windows credentials used for the LDAP bind.
@@ -296,6 +297,40 @@ The `ErrUserNotFound` / `ErrLDAPLookup` split is the one that matters for an aut
 > [!IMPORTANT]
 > **Changed behaviour.** Earlier versions had no limit and opened a new connection for every lookup that found the pool empty. A deployment that runs more than 32 lookups at the same moment will now see the excess wait. Raise the limit, or pass `WithLDAPMaxConcurrentLookups(0)` to restore the old behaviour.
 
+#### `NewGSSAPIClient`
+
+```go
+func NewGSSAPIClient(state tls.ConnectionState) (*GSSAPIClient, error)
+```
+
+Returns the client side of a Kerberos (SASL GSSAPI) bind made as the account the process runs as — the bind `LDAPProvider` performs — for a connection you open yourself. Use it for directory work the provider does not cover: reading other attributes, querying one particular domain controller, or modifying entries. No service-account password is needed. gwim does not dial or own the connection, so its address, TLS settings and timeouts stay yours.
+
+`GSSAPIClient` has the method set of the `GSSAPIClient` interface in `github.com/go-ldap/ldap/v3`, so it can be handed straight to `GSSAPIBind`:
+
+```go
+conn, err := ldap.DialURL("ldaps://dc01.corp.local:636")
+if err != nil {
+    return err
+}
+defer conn.Close()
+
+state, _ := conn.TLSConnectionState()
+client, err := gwim.NewGSSAPIClient(state)
+if err != nil {
+    return err
+}
+if err := conn.GSSAPIBind(client, "ldap/dc01.corp.local", ""); err != nil {
+    return err
+}
+// conn.Search(...), conn.Modify(...)
+```
+
+**Channel binding:** the bind carries the server certificate from `state`, so a domain controller that enforces LDAP channel binding accepts it and the tokens are useless on any other connection. Pass the state of the very connection the bind is sent on.
+
+**TLS is required.** The client negotiates no SASL security layer and leaves protecting the session to TLS, so `NewGSSAPIClient` refuses a state with no server certificate. Certificate verification is the dialer's job — do not disable it.
+
+**Lifecycle:** a client serves one bind at a time and is not safe for concurrent use. `GSSAPIBind` releases its Windows handles when the bind ends, successful or not, by calling `DeleteSecContext`.
+
 ### Outbound Authentication (Client)
 
 Authenticate requests *to* another service as the calling process's own Windows identity — for a service, the account it runs under. No keytab, no stored password, and no user impersonation.
@@ -328,6 +363,9 @@ resp, err := client.Get("https://api.example.local/auth/token")
 ```
 
 Build requests that carry a body with `http.NewRequest` and a `*bytes.Reader`, `*bytes.Buffer` or `*strings.Reader` so the body can be replayed if the server needs more than one leg. A `401` the server does not accompany with a continuation token is returned to the caller unchanged.
+
+<a id="authenticated-http-client-channel-binding"></a>
+**Channel binding:** over `https://` each authentication is bound to the server certificate of the TLS connection it is sent on, so a server that enforces Extended Protection for Authentication (IIS, or `WithChannelBinding` here) accepts it and the token is useless on any other connection. Nothing needs to be switched on. The Kerberos token is bound only when the base transport is an `*http.Transport` — the default, or one passed to `WithClientBaseTransport`. If you wrap the transport in another `http.RoundTripper` (tracing, logging), the Kerberos token is sent unbound and such a server refuses it; put the wrapper around the transport `NewNegotiateTransport` returns instead. The NTLM fallback binds to the certificate seen on the Kerberos attempt's response. The binding is covered by an automated test against real SSPI over real TLS on a loopback, where Negotiate settles on NTLM; it has not been exercised with a Kerberos ticket from a domain controller, so test it in your environment before relying on it.
 
 **NTLM and connections:** NTLM is connection-oriented — the server binds a half-finished handshake to the connection its challenge arrived on. When `WithNTLMFallback` is set, the default base transport is replaced with one that allows a single connection per host with HTTP/2 disabled, and requests are serialised so two handshakes cannot interleave on that connection. Expect one request at a time to the target. If you supply your own base transport with `WithClientBaseTransport`, it must preserve those properties.
 
@@ -409,7 +447,7 @@ handler = http.NewCrossOriginProtection().Handler(handler) // Go 1.25+
 
 ### Whose account is it?
 
-`User` returns the account name without its domain, and Windows will authenticate anyone from a domain the server trusts, as well as local accounts on the server. Use `WithAllowedDomains` unless only one domain can ever reach you. See the warning under [Authentication](#authentication).
+`User` returns the account name without its domain, and Windows will authenticate anyone from a domain the server trusts, as well as local accounts on the server. The LDAP provider refuses to match such a user to a same-named account in your directory, but anything that keys on `User` alone cannot tell them apart. Use `WithAllowedDomains` unless only one domain can ever reach you, and restore `SetUserDomain` along with `SetUser` when resuming sessions. See the warning under [Authentication](#authentication).
 
 ### Relayed logins
 

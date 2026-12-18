@@ -29,6 +29,27 @@ type mockWinCertStore struct {
 	certKeyFn          func(ctx any) (crypto.Signer, error)
 	closeFn            func() error
 	closeCalls         int
+	// certs is what the store holds, for CertsMatching. When nil, the store
+	// holds the one certificate certByCommonNameFn returns.
+	certs func() []*x509.Certificate
+}
+
+func (m *mockWinCertStore) CertsMatching(match func(*x509.Certificate) bool) ([]storeCert, error) {
+	var all []*x509.Certificate
+	if m.certs != nil {
+		all = m.certs()
+	} else if m.certByCommonNameFn != nil {
+		if leaf, _, _, err := m.certByCommonNameFn(""); err == nil && leaf != nil {
+			all = []*x509.Certificate{leaf}
+		}
+	}
+	var found []storeCert
+	for _, leaf := range all {
+		if match(leaf) {
+			found = append(found, storeCert{leaf: leaf, ctx: leaf})
+		}
+	}
+	return found, nil
 }
 
 func (m *mockWinCertStore) CertByCommonName(cn string) (*x509.Certificate, any, [][]*x509.Certificate, error) {

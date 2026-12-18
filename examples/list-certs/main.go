@@ -4,16 +4,16 @@
 
 //go:build windows
 
-// Command list-certs prints the subject (Common Name) of every certificate in
-// the Windows "MY" certificate store, in the exact form it must be given to
-// gwim.GetWin32Cert / gwim.GetCertificateFunc and to the -cert-subject flag of
-// the example servers.
+// Command list-certs prints, for every certificate in the Windows "MY"
+// certificate store, the names that can be given to gwim.GetWin32CertExact /
+// gwim.GetCertificateFuncExact and to the -cert-subject flag of the example
+// servers.
 //
-// gwim resolves a certificate with the Windows CERT_FIND_SUBJECT_STR search,
-// which is a case-insensitive substring match against the certificate subject
-// and returns the first match. This tool therefore also flags names that are
-// ambiguous (a name that is a substring of another certificate's subject) or
-// duplicated across certificates.
+// The Exact functions look at every certificate in the store and take the one
+// whose Common Name or one of whose DNS names is exactly the name asked for,
+// so a certificate with no subject is addressed by any of its DNS names. When
+// several certificates carry the same name gwim uses the one expiring last
+// that validates; this tool flags such shared names.
 //
 // Usage:
 //
@@ -25,6 +25,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/json"
 	"flag"
@@ -42,8 +43,12 @@ import (
 
 // record is one certificate found in a store.
 type record struct {
-	// Name is the value to pass to gwim (the certificate's Common Name).
-	Name          string    `json:"name"`
+	// Name is a value to pass to gwim: the certificate's Common Name, or its
+	// first DNS name when it has no Common Name.
+	Name string `json:"name"`
+	// Names is every value gwim accepts for this certificate: the Common
+	// Name and the DNS names.
+	Names         []string  `json:"names"`
 	Store         string    `json:"store"`
 	Subject       string    `json:"subject"`
 	Issuer        string    `json:"issuer"`
@@ -52,17 +57,22 @@ type record struct {
 	HasServerAuth bool      `json:"hasServerAuthEKU"`
 	HasPrivateKey bool      `json:"hasPrivateKey"`
 	Usable        bool      `json:"usable"`
-	// Problems lists reasons the name is unusable or risky to rely on.
+	// Problems lists reasons the certificate cannot be loaded.
 	Problems []string `json:"problems,omitempty"`
-	// VerifyError is gwim.GetWin32Cert's own error for this name, if -verify.
+	// Shared lists names that another certificate in the same store also
+	// carries. gwim then picks between them, so this is a note, not a fault.
+	Shared []string `json:"sharedNames,omitempty"`
+	// VerifyError is gwim.GetWin32CertExact's own error for this name, if -verify.
 	VerifyError string `json:"verifyError,omitempty"`
+
+	der []byte // the certificate itself, to tell which one gwim loaded
 }
 
 func main() {
 	storeArg := flag.String("store", "localmachine", "store to scan: localmachine, currentuser, or both")
 	all := flag.Bool("all", false, "print every certificate, including ones gwim cannot load, with the reason")
 	asJSON := flag.Bool("json", false, "emit JSON instead of text")
-	verify := flag.Bool("verify", true, "confirm each name by actually calling gwim.GetWin32Cert")
+	verify := flag.Bool("verify", true, "confirm each name by actually calling gwim.GetWin32CertExact")
 	flag.Parse()
 
 	var locs []string
@@ -164,8 +174,15 @@ func enumerate(locFlag uint32, label string) ([]record, error) {
 			continue // skip anything that is not a parseable X.509 cert
 		}
 
+		names := certNames(cert)
+		name := ""
+		if len(names) > 0 {
+			name = names[0]
+		}
 		rec := record{
-			Name:          cert.Subject.CommonName,
+			Name:          name,
+			Names:         names,
+			der:           der,
 			Store:         label,
 			Subject:       cert.Subject.String(),
 			Issuer:        cert.Issuer.String(),
@@ -177,6 +194,20 @@ func enumerate(locFlag uint32, label string) ([]record, error) {
 		recs = append(recs, rec)
 	}
 	return recs, nil
+}
+
+// certNames returns the names gwim matches a certificate by, without
+// duplicates: the Common Name, when there is one, then the DNS names.
+func certNames(cert *x509.Certificate) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, n := range append([]string{cert.Subject.CommonName}, cert.DNSNames...) {
+		if k := strings.ToLower(n); n != "" && !seen[k] {
+			seen[k] = true
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 // serverAuthOK reports whether the certificate satisfies the ServerAuth EKU
@@ -196,14 +227,16 @@ func serverAuthOK(cert *x509.Certificate) bool {
 
 var procNCryptFreeObject = windows.NewLazySystemDLL("ncrypt.dll").NewProc("NCryptFreeObject")
 
-// hasPrivateKey reports whether a usable private key is bound to the cert.
+// hasPrivateKey reports whether a private key gwim can use is bound to the
+// cert. gwim only works with CNG keys, and Windows only looks for one when
+// asked to, so the flag is needed for the answer to be right either way.
 func hasPrivateKey(ctx *windows.CertContext) bool {
 	var kh windows.Handle
 	var keySpec uint32
 	var callerFree bool
 	err := windows.CryptAcquireCertificatePrivateKey(
 		ctx,
-		windows.CRYPT_ACQUIRE_SILENT_FLAG,
+		windows.CRYPT_ACQUIRE_SILENT_FLAG|windows.CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG,
 		nil,
 		&kh,
 		&keySpec,
@@ -228,7 +261,7 @@ func annotate(recs []record) {
 	for i := range recs {
 		rec := &recs[i]
 		if rec.Name == "" {
-			rec.Problems = append(rec.Problems, "no Common Name; gwim cannot address this certificate by subject")
+			rec.Problems = append(rec.Problems, "no Common Name and no DNS names; gwim cannot address this certificate")
 		}
 		if now.Before(rec.NotBefore) {
 			rec.Problems = append(rec.Problems, "not yet valid (NotBefore "+rec.NotBefore.Format(time.RFC3339)+")")
@@ -240,31 +273,28 @@ func annotate(recs []record) {
 			rec.Problems = append(rec.Problems, "missing Server Authentication EKU")
 		}
 		if !rec.HasPrivateKey {
-			rec.Problems = append(rec.Problems, "no accessible private key")
+			rec.Problems = append(rec.Problems, "no accessible CNG private key")
 		}
 	}
 
-	// Flag names that CERT_FIND_SUBJECT_STR cannot resolve unambiguously.
+	// Note names that more than one certificate in the same store answers to.
 	for i := range recs {
 		a := &recs[i]
-		if a.Name == "" {
-			continue
-		}
-		needle := strings.ToLower(a.Name)
-		for j := range recs {
-			if i == j || recs[j].Store != a.Store {
-				continue
+		for _, name := range a.Names {
+			shared := false
+			for j := range recs {
+				if i == j || recs[j].Store != a.Store {
+					continue
+				}
+				for _, other := range recs[j].Names {
+					if strings.EqualFold(name, other) {
+						shared = true
+					}
+				}
 			}
-			other := recs[j]
-			if !strings.Contains(strings.ToLower(other.Subject), needle) {
-				continue
+			if shared {
+				a.Shared = append(a.Shared, name+" is also a name of another certificate in "+a.Store+"; gwim uses the one expiring last that validates")
 			}
-			if strings.EqualFold(a.Name, other.Name) {
-				a.Problems = append(a.Problems, "duplicate Common Name in "+a.Store+"; gwim uses whichever the store lists first")
-			} else {
-				a.Problems = append(a.Problems, "ambiguous: substring of another subject ("+other.Subject+"); gwim may match either")
-			}
-			break
 		}
 	}
 }
@@ -280,10 +310,15 @@ func runVerify(recs []record) {
 		if rec.Store == "CurrentUser" {
 			store = gwim.CertStoreCurrentUser
 		}
-		src, err := gwim.GetWin32Cert(rec.Name, store)
+		src, err := gwim.GetWin32CertExact(rec.Name, store)
 		if err != nil {
 			rec.VerifyError = err.Error()
 			continue
+		}
+		// Another certificate may carry the same name and be the one gwim
+		// picks; this one is then never served.
+		if loaded := src.Certificate.Certificate; len(loaded) == 0 || !bytes.Equal(loaded[0], rec.der) {
+			rec.VerifyError = "superseded: gwim loads another certificate that carries the name " + rec.Name
 		}
 		src.Close()
 	}
@@ -317,20 +352,23 @@ func emitText(recs []record, all bool) {
 			continue
 		}
 		if shown == 0 {
-			fmt.Println("Pass the name below as gwim.GetWin32Cert's subject / the -cert-subject flag.")
+			fmt.Println("Pass any of a certificate's names as gwim.GetWin32CertExact's subject / the -cert-subject flag.")
 			fmt.Println()
 		}
 		shown++
 
 		name := rec.Name
 		if name == "" {
-			name = "(no Common Name)"
+			name = "(no names)"
 		}
 		status := "OK"
 		if !rec.Usable {
 			status = "UNUSABLE"
 		}
 		fmt.Printf("%s\t[%s %s]\n", name, rec.Store, status)
+		if len(rec.Names) > 1 {
+			fmt.Printf("    names   : %s\n", strings.Join(rec.Names, ", "))
+		}
 		fmt.Printf("    subject : %s\n", rec.Subject)
 		fmt.Printf("    issuer  : %s\n", rec.Issuer)
 		fmt.Printf("    valid   : %s .. %s\n",
@@ -340,6 +378,9 @@ func emitText(recs []record, all bool) {
 		}
 		for _, p := range rec.Problems {
 			fmt.Printf("    warn    : %s\n", p)
+		}
+		for _, p := range rec.Shared {
+			fmt.Printf("    note    : %s\n", p)
 		}
 		fmt.Println()
 	}

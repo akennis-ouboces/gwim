@@ -5,11 +5,13 @@
 package auth
 
 import (
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -98,24 +100,25 @@ func (c *spnegoContext) Update(token []byte) ([]byte, error) {
 
 // --- NTLM with channel binding token (CBT) ---
 
-// certCapture stores the raw DER of the TLS server certificate observed on the
-// first response. The fallback provider reads it when building the NTLM
-// AUTHENTICATE message so the channel binding token (CBT) can be included.
+// certCapture stores the TLS server certificate observed on the responses of
+// the request being authenticated; ClientTransport clears it before each one.
+// The fallback provider reads it when building the NTLM AUTHENTICATE message
+// so the channel binding token (CBT) can be included.
 type certCapture struct {
-	mu  sync.RWMutex
-	raw []byte
+	mu   sync.RWMutex
+	cert *x509.Certificate
 }
 
-func (c *certCapture) store(raw []byte) {
+func (c *certCapture) store(cert *x509.Certificate) {
 	c.mu.Lock()
-	c.raw = raw
+	c.cert = cert
 	c.mu.Unlock()
 }
 
-func (c *certCapture) load() []byte {
+func (c *certCapture) load() *x509.Certificate {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.raw
+	return c.cert
 }
 
 // certCapturingTransport wraps a base RoundTripper and records the TLS server
@@ -131,7 +134,7 @@ func (t *certCapturingTransport) RoundTrip(req *http.Request) (*http.Response, e
 		return nil, err
 	}
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
-		t.capture.store(resp.TLS.PeerCertificates[0].Raw)
+		t.capture.store(resp.TLS.PeerCertificates[0])
 	}
 	return resp, nil
 }
@@ -240,13 +243,13 @@ type ntlmWithCBTProvider struct {
 
 func (p *ntlmWithCBTProvider) NewContext() (clientSecurityContext, []byte, error) {
 	var cbt []byte
-	if raw := p.capture.load(); len(raw) > 0 {
+	if cert := p.capture.load(); cert != nil {
 		var err error
-		cbt, err = createChannelBindings(raw)
+		cbt, err = createChannelBindings(cert)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create channel bindings for NTLM fallback: %w", err)
 		}
-		debugf("fallback: computed CBT from TLS cert (%d bytes raw cert → %d bytes CBT)", len(raw), len(cbt))
+		debugf("fallback: computed CBT from TLS cert (%d bytes raw cert → %d bytes CBT)", len(cert.Raw), len(cbt))
 	} else {
 		debugf("fallback: no TLS cert captured — NTLM will proceed without CBT (plain HTTP or cert not yet seen)")
 	}
@@ -271,6 +274,71 @@ type ClientTransport struct {
 	verifyMutual     bool
 	serialize        bool
 	mu               sync.Mutex
+
+	// capture, when set, receives the server certificate seen by base, and
+	// plainBase is base without that recording. Requests that are not
+	// authenticated go through plainBase, so only the request being
+	// authenticated - one at a time, under mu - ever writes to capture.
+	capture   *certCapture
+	plainBase http.RoundTripper
+
+	// allowedHosts holds the lower-cased hostnames credentials may be sent to.
+	// nil means no restriction at all; NewNegotiateTransport always sets it,
+	// so that only happens when the struct is built directly, as tests do.
+	allowedHosts map[string]bool
+	// allowHTTP permits authenticating over plain http://.
+	allowHTTP bool
+}
+
+// ClientConfig configures NewNegotiateTransport.
+type ClientConfig struct {
+	// NTLMFallback enables NTLM-within-SPNEGO when the server answers the
+	// Kerberos attempt with a bare 401.
+	NTLMFallback bool
+	// Base sends the requests. nil means http.DefaultTransport.
+	Base http.RoundTripper
+	// AllowedHosts are the hostnames (without port) credentials may be sent
+	// to, compared case-insensitively. Empty means the host part of the SPN.
+	AllowedHosts []string
+	// AllowInsecureHTTP permits authenticating over plain http://.
+	AllowInsecureHTTP bool
+}
+
+// spnHost returns the lower-cased host component of an SPN such as
+// "HTTP/api.example.local", "HTTP/api.example.local:8443" or
+// "HTTP/api.example.local/service", or "" when the SPN has none.
+func spnHost(spn string) string {
+	parts := strings.Split(spn, "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	host := parts[1]
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		host = host[:i]
+	}
+	return canonicalHost(host)
+}
+
+// canonicalHost lower-cases a hostname and drops surrounding space and the
+// trailing dot of a fully-qualified name, so equivalent spellings compare equal.
+func canonicalHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+}
+
+// mayAuthenticate reports whether credentials may be sent to u: the scheme
+// must be https (or http when explicitly allowed) and the host must be one the
+// transport was set up for.
+func (t *ClientTransport) mayAuthenticate(u *url.URL) bool {
+	if t.allowedHosts == nil {
+		return true
+	}
+	if u == nil {
+		return false
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && t.allowHTTP) {
+		return false
+	}
+	return t.allowedHosts[canonicalHost(u.Hostname())]
 }
 
 // NewNegotiateTransport acquires the current process's credentials and returns
@@ -280,12 +348,32 @@ type ClientTransport struct {
 // recognises the NTLMSSP signature regardless of the HTTP scheme header. For
 // HTTPS endpoints, the TLS server certificate is captured automatically and
 // included as a channel binding token so that IIS Extended Protection for
-// Authentication (EPA) validation succeeds. Pass nil for base to use
-// http.DefaultTransport.
-func NewNegotiateTransport(spn string, ntlmFallback bool, base http.RoundTripper) (*ClientTransport, error) {
+// Authentication (EPA) validation succeeds.
+//
+// Credentials are only ever sent over https to cfg.AllowedHosts, which defaults
+// to the host named in spn. Any other request - a redirect to a different
+// host, say - is handed to the base transport untouched, with no credentials.
+// An SPN with no host component needs cfg.AllowedHosts spelled out.
+func NewNegotiateTransport(spn string, cfg ClientConfig) (*ClientTransport, error) {
 	if spn == "" {
 		return nil, fmt.Errorf("gwim: Negotiate SPN is required")
 	}
+	// Resolved before any credentials are acquired, so this error path has
+	// nothing to release.
+	allowedHosts := make(map[string]bool)
+	for _, h := range cfg.AllowedHosts {
+		if h = canonicalHost(h); h != "" {
+			allowedHosts[h] = true
+		}
+	}
+	if len(allowedHosts) == 0 {
+		h := spnHost(spn)
+		if h == "" {
+			return nil, fmt.Errorf("gwim: cannot derive a host from SPN %q; name the hosts that may receive credentials with WithClientAllowedHosts", spn)
+		}
+		allowedHosts[h] = true
+	}
+	ntlmFallback, base := cfg.NTLMFallback, cfg.Base
 	creds, err := spnego.AcquireCurrentUserCredentials()
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire credentials for outbound Negotiate: %w", err)
@@ -299,6 +387,8 @@ func NewNegotiateTransport(spn string, ntlmFallback bool, base http.RoundTripper
 		provider:     &spnegoProvider{creds: creds, spn: spn},
 		target:       spn,
 		verifyMutual: true,
+		allowedHosts: allowedHosts,
+		allowHTTP:    cfg.AllowInsecureHTTP,
 	}
 	if ntlmFallback {
 		ntlmCreds, err := ntlm.AcquireCurrentUserCredentials()
@@ -307,9 +397,11 @@ func NewNegotiateTransport(spn string, ntlmFallback bool, base http.RoundTripper
 			return nil, fmt.Errorf("failed to acquire NTLM credentials for fallback: %w", err)
 		}
 		// Wrap the base transport to capture the TLS server certificate.
-		// certCapturingTransport records the cert from the first HTTPS response;
+		// certCapturingTransport records the cert from the Kerberos attempt's response;
 		// ntlmWithCBTProvider reads it when creating the AUTHENTICATE message.
 		capture := &certCapture{}
+		ct.plainBase = ct.base
+		ct.capture = capture
 		ct.base = &certCapturingTransport{base: ct.base, capture: capture}
 		ct.fallbackCreds = ntlmCreds
 		ct.fallbackProvider = &ntlmWithCBTProvider{creds: ntlmCreds, capture: capture}
@@ -338,10 +430,28 @@ func (t *ClientTransport) Close() error {
 // RoundTrip performs the handshake and returns the response to the
 // authenticated request. A bare 401 triggers the fallback provider when one
 // is configured; otherwise it is returned to the caller as-is.
+//
+// A request to a host or scheme the transport may not authenticate to is sent
+// through the base transport as it stands, with no handshake and no
+// credentials - the same thing http.Client does with the Authorization header
+// on a cross-host redirect.
 func (t *ClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !t.mayAuthenticate(req.URL) {
+		debugf("not authenticating request to %q: outside the allowed hosts or scheme for %q", req.URL, t.target)
+		if t.plainBase != nil {
+			return t.plainBase.RoundTrip(req)
+		}
+		return t.base.RoundTrip(req)
+	}
+
 	if t.serialize {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+	}
+	// Forget the certificate of any earlier request: the fallback must bind
+	// to the certificate this request's own connection presented, or to none.
+	if t.capture != nil {
+		t.capture.store(nil)
 	}
 
 	debugf("primary: starting %s handshake for %q", t.provider.Scheme(), t.target)
@@ -396,7 +506,9 @@ func (t *ClientTransport) runHandshake(req *http.Request, provider clientSecurit
 			// The exchange is over. When SPNEGO includes a mutual
 			// authentication token, feeding it to the context proves the
 			// server holds the SPN's key — a failure there means the response
-			// cannot be trusted and must not reach the caller.
+			// cannot be trusted and must not reach the caller. A response
+			// that carries no token is accepted as it is, so the server's
+			// identity then rests on TLS certificate validation alone.
 			if verifyMutual && len(serverToken) > 0 {
 				if _, err := secCtx.Update(serverToken); err != nil {
 					drainAndClose(resp)

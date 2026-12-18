@@ -19,6 +19,14 @@ import (
 type mockKerberosServerContext struct {
 	username string
 	err      error
+	releases int
+}
+
+func (m *mockKerberosServerContext) Release() error {
+	if m != nil {
+		m.releases++
+	}
+	return nil
 }
 
 func (m *mockKerberosServerContext) GetUsername() (string, error) {
@@ -30,9 +38,14 @@ type mockKerberosProvider struct {
 	context  *mockKerberosServerContext
 	authDone bool
 	err      error
+	calls    int
+	cbt      []byte // channel bindings of the most recent call
+	flags    uint32 // flags of the most recent call
 }
 
-func (m *mockKerberosProvider) NewServerContext(creds *sspi.Credentials, clientToken []byte) (kerberosServerContext, bool, []byte, error) {
+func (m *mockKerberosProvider) NewServerContext(creds *sspi.Credentials, clientToken, cbt []byte, flags uint32) (kerberosServerContext, bool, []byte, error) {
+	m.calls++
+	m.cbt, m.flags = cbt, flags
 	return m.context, m.authDone, nil, m.err
 }
 
@@ -120,7 +133,7 @@ func TestKerberosAuthn(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := kerberosAuthn(nil, tt.mockProvider, DefaultAuthErrorHandlers())
+			handler := kerberosAuthn(nil, tt.mockProvider, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 			nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				username, _ := r.Context().Value(ContextKeyUsername).(string)
 				if username != tt.expectedUser {
@@ -165,7 +178,7 @@ func TestKerberosAuthn_CustomHandlers(t *testing.T) {
 	opts.ApplyGeneralError()
 
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
-		handler := kerberosAuthn(nil, nil, opts)
+		handler := kerberosAuthn(nil, nil, opts, ServerAuthOptions{})
 		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
 		rr := httptest.NewRecorder()
 
@@ -186,7 +199,7 @@ func TestKerberosAuthn_CustomHandlers(t *testing.T) {
 		}
 		optsWithSpecific.ApplyGeneralError()
 
-		handler := kerberosAuthn(nil, nil, optsWithSpecific)
+		handler := kerberosAuthn(nil, nil, optsWithSpecific, ServerAuthOptions{})
 		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
 		req.Header.Set(authorization, "Negotiate invalid-base64-!!!")
 		rr := httptest.NewRecorder()

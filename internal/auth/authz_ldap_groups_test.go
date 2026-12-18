@@ -495,13 +495,19 @@ func TestGroupLookupGroups(t *testing.T) {
 
 	t.Run("ExpiredDeadlineReturnsDeadlineExceeded", func(t *testing.T) {
 		release := make(chan struct{})
+		connected := make(chan struct{})
 		withConnector(t, func(LdapServerInfo) (ldapClient, error) {
+			close(connected)
 			return &mockLdapClient{SearchFunc: func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 				<-release
 				return foundUserSearch()(req)
 			}}, nil
 		})
 		defer close(release)
+		// Groups abandons its lookup goroutine when the deadline passes. Wait
+		// until that goroutine has read the connector, so withConnector's
+		// cleanup does not restore it concurrently with the read.
+		defer func() { <-connected }()
 
 		g := NewGroupLookup(testServerInfo(), AuthErrorHandlers{})
 

@@ -7,6 +7,7 @@ package auth
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -55,8 +56,7 @@ func (m *mockLdapClient) GSSAPIBind(client ldap.GSSAPIClient, target, password s
 }
 
 func TestCreateChannelBindings(t *testing.T) {
-	certRaw := []byte("test certificate raw bytes")
-	bindings, err := createChannelBindings(certRaw)
+	bindings, err := createChannelBindings(&x509.Certificate{Raw: []byte("test certificate raw bytes")})
 	if err != nil {
 		t.Fatalf("createChannelBindings() unexpected error: %v", err)
 	}

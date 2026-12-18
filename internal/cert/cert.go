@@ -61,6 +61,22 @@ func GetWin32Cert(subject string, store CertStore) (*CertificateSource, error) {
 	return (&win32CertStoreBackend{}).GetCertificate(subject, store)
 }
 
+// GetWin32CertExact finds a certificate by exact name: subject must be the
+// certificate's common name or one of its DNS names, compared in full and
+// case-insensitively. Every certificate in the store is considered, so a
+// certificate with no subject that carries its names only as subject
+// alternative names is found, and one whose subject merely contains the name
+// is ignored.
+//
+// When several certificates carry the name - a renewed certificate beside the
+// one it replaces - the one that expires last is used; if it does not pass
+// validation or its private key cannot be reached, the next is tried.
+// GetWin32Cert instead accepts whatever certificate the store's substring
+// search of the subject returns first.
+func GetWin32CertExact(subject string, store CertStore) (*CertificateSource, error) {
+	return (&win32CertStoreBackend{exact: true}).GetCertificate(subject, store)
+}
+
 // cachedCert pairs a CertificateSource with its parsed leaf expiry so that
 // both values are always read and written together as a single atomic unit.
 type cachedCert struct {
@@ -132,6 +148,13 @@ func (c *certCloser) Close() error {
 // on the request path.
 func GetCertificateFunc(subject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error) {
 	return newCertificateFunc(subject, store, refreshThreshold, retryInterval, &win32CertStoreBackend{})
+}
+
+// GetCertificateFuncExact is GetCertificateFunc with the exact name lookup
+// described on GetWin32CertExact, used for the initial fetch and for every
+// background refresh.
+func GetCertificateFuncExact(subject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error) {
+	return newCertificateFunc(subject, store, refreshThreshold, retryInterval, &win32CertStoreBackend{exact: true})
 }
 
 // newCertificateFunc is the testable core of GetCertificateFunc. It accepts a

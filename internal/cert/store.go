@@ -11,11 +11,21 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"runtime"
+	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/google/certtostore"
 	"golang.org/x/sys/windows"
 )
+
+// storeCert is one certificate found in a store, with the store's own handle
+// to it, which CertKey needs to reach the private key.
+type storeCert struct {
+	leaf *x509.Certificate
+	ctx  any
+}
 
 // certStoreBackend retrieves a validated, TLS-ready certificate from a backing
 // store. The returned CertificateSource must be closed by the caller when no
@@ -33,6 +43,8 @@ type certStoreBackend interface {
 // Windows-specific type to win32CertStore below.
 type winCertStore interface {
 	CertByCommonName(cn string) (*x509.Certificate, any, [][]*x509.Certificate, error)
+	// CertsMatching returns every certificate in the store that match accepts.
+	CertsMatching(match func(*x509.Certificate) bool) ([]storeCert, error)
 	CertKey(ctx any) (crypto.Signer, error)
 	Close() error
 }
@@ -40,8 +52,12 @@ type winCertStore interface {
 // win32CertStore adapts *certtostore.WinCertStore to the winCertStore
 // interface, handling the *windows.CertContext type conversion internally.
 type win32CertStore struct {
-	wcs     *certtostore.WinCertStore
-	certCtx *windows.CertContext
+	wcs         *certtostore.WinCertStore
+	currentUser bool
+	// certCtxs and stores are everything handed out or opened so far; they
+	// stay alive until Close because a signer may still be using them.
+	certCtxs []*windows.CertContext
+	stores   []windows.Handle
 }
 
 func (s *win32CertStore) CertByCommonName(cn string) (*x509.Certificate, any, [][]*x509.Certificate, error) {
@@ -52,8 +68,57 @@ func (s *win32CertStore) CertByCommonName(cn string) (*x509.Certificate, any, []
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	s.certCtx = ctx
+	s.certCtxs = append(s.certCtxs, ctx)
 	return cert, ctx, chains, nil
+}
+
+// CertsMatching walks the whole "MY" store itself. certtostore can only search
+// by a substring of the subject, which cannot find a certificate that carries
+// its names in the subject alternative name extension alone, nor look past the
+// first hit.
+func (s *win32CertStore) CertsMatching(match func(*x509.Certificate) bool) ([]storeCert, error) {
+	storeName, err := windows.UTF16PtrFromString("MY")
+	if err != nil {
+		return nil, err
+	}
+	loc := uint32(windows.CERT_SYSTEM_STORE_LOCAL_MACHINE)
+	if s.currentUser {
+		loc = windows.CERT_SYSTEM_STORE_CURRENT_USER
+	}
+	h, err := windows.CertOpenStore(
+		windows.CERT_STORE_PROV_SYSTEM,
+		0,
+		0,
+		loc|windows.CERT_STORE_READONLY_FLAG,
+		uintptr(unsafe.Pointer(storeName)),
+	)
+	runtime.KeepAlive(storeName)
+	if err != nil {
+		return nil, err
+	}
+	s.stores = append(s.stores, h)
+
+	var found []storeCert
+	var ctx *windows.CertContext
+	for {
+		// Each call frees the context passed in and returns the next one, or
+		// nil once the store is exhausted.
+		ctx, _ = windows.CertEnumCertificatesInStore(h, ctx)
+		if ctx == nil {
+			break
+		}
+		der := make([]byte, ctx.Length)
+		copy(der, unsafe.Slice(ctx.EncodedCert, ctx.Length))
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil || !match(leaf) {
+			continue
+		}
+		// The enumeration frees ctx on its next step; keep a reference.
+		dup := windows.CertDuplicateCertificateContext(ctx)
+		s.certCtxs = append(s.certCtxs, dup)
+		found = append(found, storeCert{leaf: leaf, ctx: dup})
+	}
+	return found, nil
 }
 
 func (s *win32CertStore) CertKey(ctx any) (crypto.Signer, error) {
@@ -62,9 +127,14 @@ func (s *win32CertStore) CertKey(ctx any) (crypto.Signer, error) {
 }
 
 func (s *win32CertStore) Close() error {
-	if s.certCtx != nil {
-		certtostore.FreeCertContext(s.certCtx)
+	for _, ctx := range s.certCtxs {
+		certtostore.FreeCertContext(ctx)
 	}
+	s.certCtxs = nil
+	for _, h := range s.stores {
+		windows.CertCloseStore(h, 0)
+	}
+	s.stores = nil
 	return s.wcs.Close()
 }
 
@@ -79,9 +149,33 @@ type certVerifier func(*x509.Certificate, x509.VerifyOptions) ([][]*x509.Certifi
 // win32CertStoreBackend implements certStoreBackend using the Windows
 // certificate store via certtostore. openFn and verifyFn are nil in production;
 // tests set them to inject mock stores and chains.
+//
+// exact makes GetCertificate look through the whole store for certificates
+// whose common name or DNS names include the requested subject exactly.
+// Without it the store's own search applies, which is a substring match on
+// the whole subject that returns the first hit.
 type win32CertStoreBackend struct {
 	openFn   storeOpener
 	verifyFn certVerifier
+	exact    bool
+}
+
+// certMatchesSubject reports whether subject is, ignoring case, exactly the
+// certificate's common name or one of its DNS names.
+func certMatchesSubject(leaf *x509.Certificate, subject string) bool {
+	// A certificate with no common name must not match an empty request.
+	if subject == "" {
+		return false
+	}
+	if strings.EqualFold(leaf.Subject.CommonName, subject) {
+		return true
+	}
+	for _, name := range leaf.DNSNames {
+		if strings.EqualFold(name, subject) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *win32CertStoreBackend) open(opts certtostore.WinCertStoreOptions) (winCertStore, error) {
@@ -92,7 +186,7 @@ func (b *win32CertStoreBackend) open(opts certtostore.WinCertStoreOptions) (winC
 	if err != nil {
 		return nil, err
 	}
-	return &win32CertStore{wcs: wcs}, nil
+	return &win32CertStore{wcs: wcs, currentUser: opts.CurrentUser}, nil
 }
 
 func (b *win32CertStoreBackend) verify(leaf *x509.Certificate, opts x509.VerifyOptions) ([][]*x509.Certificate, error) {
@@ -120,12 +214,69 @@ func (b *win32CertStoreBackend) GetCertificate(subject string, store CertStore) 
 		return nil, fmt.Errorf("failed to open %s cert store: %w", storeName, err)
 	}
 
+	if b.exact {
+		return b.getExact(wcs, subject, storeName)
+	}
+
+	// The store search is a case-insensitive substring match on the whole
+	// subject and returns the first hit, so "localhost" also finds a
+	// certificate issued to "notlocalhost.example".
 	leaf, ctx, _, err := wcs.CertByCommonName(subject)
 	if err != nil {
 		wcs.Close()
 		return nil, fmt.Errorf("certificate with subject %q not found in %s: %w", subject, storeName, err)
 	}
+	src, err := b.load(wcs, leaf, ctx, subject, storeName)
+	if err != nil {
+		wcs.Close()
+		return nil, err
+	}
+	return src, nil
+}
 
+// getExact finds the certificate named subject by looking at every
+// certificate in the store, so it finds one that has no subject at all and
+// carries the name as a DNS name only, and is not thrown by another
+// certificate whose subject merely contains the name. When several
+// certificates carry the name - a renewed one beside the one it replaces -
+// the one that expires last is used, falling back to the next if it does not
+// validate or its private key cannot be reached.
+func (b *win32CertStoreBackend) getExact(wcs winCertStore, subject, storeName string) (*CertificateSource, error) {
+	found, err := wcs.CertsMatching(func(leaf *x509.Certificate) bool {
+		return certMatchesSubject(leaf, subject)
+	})
+	if err != nil {
+		wcs.Close()
+		return nil, fmt.Errorf("failed to search %s for certificate %q: %w", storeName, subject, err)
+	}
+	if len(found) == 0 {
+		wcs.Close()
+		return nil, fmt.Errorf("no certificate in %s has %q as its common name or as one of its DNS names; names are compared in full, not as substrings", storeName, subject)
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		return found[i].leaf.NotAfter.After(found[j].leaf.NotAfter)
+	})
+
+	var firstErr error
+	for _, c := range found {
+		src, err := b.load(wcs, c.leaf, c.ctx, subject, storeName)
+		if err == nil {
+			return src, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	wcs.Close()
+	if len(found) > 1 {
+		return nil, fmt.Errorf("none of the %d certificates named %q in %s can be used; the one expiring last: %w", len(found), subject, storeName, firstErr)
+	}
+	return nil, firstErr
+}
+
+// load validates leaf and pairs it with its private key. It never closes wcs:
+// on success the returned source owns it, on failure the caller decides.
+func (b *win32CertStoreBackend) load(wcs winCertStore, leaf *x509.Certificate, ctx any, subject, storeName string) (*CertificateSource, error) {
 	// Validate the certificate: checks expiry, EKU (ServerAuth), and chain integrity.
 	// x509.Verify uses the Windows certificate verification API on Windows, which
 	// resolves and validates the full issuer chain from the system store.
@@ -133,7 +284,6 @@ func (b *win32CertStoreBackend) GetCertificate(subject string, store CertStore) 
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	})
 	if err != nil {
-		wcs.Close()
 		return nil, fmt.Errorf("certificate %q in %s failed validation: %w", subject, storeName, err)
 	}
 
@@ -153,7 +303,6 @@ func (b *win32CertStoreBackend) GetCertificate(subject string, store CertStore) 
 	// operations. They are released when Close is called on the returned source.
 	signer, err := wcs.CertKey(ctx)
 	if err != nil {
-		wcs.Close()
 		return nil, fmt.Errorf("failed to acquire private key for %q in %s: %w%s", subject, storeName, err, legacyKeyHint(err))
 	}
 
@@ -161,6 +310,8 @@ func (b *win32CertStoreBackend) GetCertificate(subject string, store CertStore) 
 		Certificate: tls.Certificate{
 			Certificate: rawChain,
 			PrivateKey:  signer,
+			// Saves crypto/tls and channel binding a parse on every handshake.
+			Leaf: chain[0],
 		},
 		wcs: wcs,
 	}, nil

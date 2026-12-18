@@ -11,7 +11,7 @@ Deploying a Go service inside a corporate Active Directory domain normally means
 | Windows OS | All features (library uses Windows SSPI / CryptoAPI) |
 | Active Directory domain membership | Kerberos authentication |
 | A registered SPN for the server host (e.g. `HTTP/myserver.corp.local`) | Kerberos authentication |
-| A certificate imported into the Windows certificate store | `GetWin32Cert` / `GetCertificateFunc` |
+| A certificate imported into the Windows certificate store | `GetWin32CertExact` / `GetCertificateFuncExact` |
 | LDAP-reachable domain controller + a service account SPN | `NewLDAPProvider` |
 
 ## Installation
@@ -31,6 +31,7 @@ import (
     "crypto/tls"
     "log"
     "net/http"
+    "time"
 
     "github.com/akennis/gwim"
 )
@@ -47,7 +48,7 @@ func main() {
     defer sspiProvider.Close()
 
     // Retrieve a TLS certificate from the Windows certificate store
-    certSource, _ := gwim.GetWin32Cert("myserver.corp.local", gwim.CertStoreLocalMachine)
+    certSource, _ := gwim.GetWin32CertExact("myserver.corp.local", gwim.CertStoreLocalMachine)
     defer certSource.Close()
 
     srv := &http.Server{
@@ -55,7 +56,10 @@ func main() {
         Handler: sspiProvider.Middleware(mux),
         TLSConfig: &tls.Config{
             Certificates: []tls.Certificate{certSource.Certificate},
+            MinVersion:   tls.VersionTLS13,
         },
+        ReadHeaderTimeout: 10 * time.Second,
+        IdleTimeout:       2 * time.Minute,
     }
 
     // Windows authenticates the current domain user transparently —
@@ -92,7 +96,7 @@ See the [examples](examples) directory for complete, runnable servers:
 
 - [**Minimal secure server**](examples/min-win-server/main.go) — TLS + Kerberos/NTLM authentication with optional LDAP group lookup, in under 200 lines.
 - [**Session-enabled secure server**](examples/sec-win-server/main.go) — adds session management and caching so that authentication and LDAP lookups happen once per session rather than on every request, with graceful shutdown and zero-downtime certificate rotation.
-- [**list-certs**](examples/list-certs/main.go) — CLI utility that prints the subject (Common Name) of every certificate in the Windows store in the exact form to pass to `GetWin32Cert` / `-cert-subject`, marking which ones `gwim` can actually load and which names are ambiguous. Run `go run ./examples/list-certs` (add `-store both -all` to see everything).
+- [**list-certs**](examples/list-certs/main.go) — CLI utility that prints, for every certificate in the Windows store, the names (Common Name and DNS names) that can be passed to `GetWin32CertExact` / `-cert-subject`, marking which certificates `gwim` can actually load and which share a name with another. Run `go run ./examples/list-certs` (add `-store both -all` to see everything).
 
 ## API
 
@@ -140,6 +144,17 @@ router.Use(sspiProvider.Middleware)
 |---|---|
 | `WithNTLM()` | Use NTLM instead of Kerberos. Required for non-domain or localhost scenarios. |
 | `WithSSPIErrorHandlers(h AuthErrorHandlers)` | Override default error responses. |
+| `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. Off by default; needs `ConfigureChannelBinding`. See below. |
+| `WithAllowedDomains(domains ...string)` | Only accept clients from the listed domains (case-insensitive); anyone else gets `403 Forbidden`. Kerberos reports the realm as a DNS name (`CORP.EXAMPLE.COM`) and NTLM reports the NetBIOS name (`CORP`), so list both forms. |
+
+> [!WARNING]
+> **`User` returns the account name without its domain.** Windows accepts a client from any domain the server trusts — another domain in the forest, an externally trusted domain, or a local account on the server itself — so `CORP\alice`, `PARTNER\alice` and `WEBSRV01\alice` all arrive as `alice`, and the LDAP provider then looks up whichever `alice` lives under your users DN. Unless your server can only ever see one domain, pass `WithAllowedDomains` (or check `UserDomain` yourself):
+>
+> ```go
+> sspiProvider, err := gwim.NewSSPIProvider(
+>     gwim.WithAllowedDomains("CORP", "corp.example.com"),
+> )
+> ```
 
 **Lifecycle:** Call `sspiProvider.Close()` on server shutdown to release Windows credential handles.
 
@@ -153,6 +168,43 @@ gwim.ConfigureNTLM(server *http.Server)
 ```
 
 Configures the `http.Server` with the `ConnContext` callback required for NTLM connection tracking. NTLM is connection-oriented — each TCP connection carries its own authentication state. This function assigns a unique ID to every connection so the NTLM handler can correlate the two-step token exchange across requests on the same keep-alive connection. **Only required when using NTLM; not needed for Kerberos.**
+
+**NTLM and HTTP/2:** NTLM tokens are only accepted over HTTP/1.x, because HTTP/2 multiplexes requests over one connection and a handshake cannot be tied to it. HTTP/2 can stay enabled on the server — the `WWW-Authenticate: NTLM` challenge is still sent over it, and browsers respond by repeating the request over HTTP/1.1. A client that sends an NTLM token over HTTP/2 gets an authentication failure (`OnAuthFailed`).
+
+#### `WithChannelBinding` and `ConfigureChannelBinding`
+
+```go
+sspiProvider, err := gwim.NewSSPIProvider(
+    gwim.WithChannelBinding(gwim.ChannelBindingRequired),
+)
+
+srv := &http.Server{Addr: addr, Handler: handler, TLSConfig: tlsConfig}
+if err := gwim.ConfigureChannelBinding(srv); err != nil {
+    log.Fatal(err)
+}
+```
+
+Without channel binding, an attacker who can get a user's machine to authenticate to something the attacker controls can forward that authentication to your server and be accepted as that user (a *relay*). Channel binding (Windows calls it Extended Protection for Authentication) closes this: the client states, inside its Kerberos or NTLM token, which server certificate it was talking to, and a token relayed from another connection states the wrong one.
+
+| Mode | Behaviour |
+|---|---|
+| `ChannelBindingOff` | No binding (default). |
+| `ChannelBindingWhenSupported` | Rejects a wrong binding, and a missing binding from a client that supports channel binding. Still accepts clients that predate channel binding altogether. |
+| `ChannelBindingRequired` | Rejects every client that does not present the correct binding. |
+
+`ConfigureChannelBinding(server *http.Server) error` records which certificate each TLS connection presented. Call it after `server.TLSConfig` is set and before the server starts. It:
+
+- requires `TLSConfig.GetCertificate`, at most one entry in `TLSConfig.Certificates`, or both; `GetConfigForClient` is not supported;
+- moves certificate selection into `GetCertificate` (a static certificate is served from there and `Certificates` is emptied);
+- switches TLS session resumption off, since a resumed handshake presents no certificate to record — every new connection does a full handshake;
+- wraps any existing `ConnContext`, so it combines with `ConfigureNTLM` in either order.
+
+Things to know before turning it on:
+
+- **TLS must terminate in this process.** Behind a TLS-terminating proxy or load balancer the client is bound to the proxy's certificate and every login fails.
+- **It fails closed.** With a mode other than `ChannelBindingOff`, a request whose connection has no recorded certificate (plain HTTP, or `ConfigureChannelBinding` not called) is refused.
+- **Clients must send the binding.** Browsers on Windows do. A program that authenticates through SSPI without supplying one is refused in *both* modes, because Windows marks its tokens as coming from a binding-capable client. That includes this package's own `NewNegotiateTransport` on its Kerberos path (its NTLM fallback does send the binding).
+- **Verification status.** NTLM enforcement is covered by an automated test against real SSPI over real TLS. The Kerberos path uses the same mechanism but has not been exercised against a domain controller; test it in your environment before relying on it.
 
 ### LDAP Group Authorization
 
@@ -196,6 +248,8 @@ router.Use(ldapProvider.Middleware)
 | `WithLDAPTimeout(d time.Duration)` | Per-operation timeout; defaults to `DefaultLdapTimeout` (5s) |
 | `WithLDAPConnectionTTL(d time.Duration)` | Max lifetime of a pooled connection; defaults to `DefaultLdapTTL` (1h) |
 | `WithLDAPUserAttributes(attrs ...string)` | Also read these AD attributes for the user (e.g. `"mail"`, `"displayName"`) on the same search as group resolution — no extra round trip. Exposed via `UserAttributes` / `UserAttribute` / `UserMail` |
+| `WithLDAPMaxConcurrentLookups(n int)` | Maximum directory lookups in progress at once, across `Middleware` and `Groups` (default: `DefaultLdapMaxConcurrentLookups`, 32). Lookups over the limit wait for a free slot until their context ends. `0` removes the cap |
+| `WithLDAPRejectUnknownUsers()` | Refuse (`403` by default, via `OnUserNotFound`) a user the directory does not know under the users DN, has disabled, or finds ambiguous, instead of passing the request on with no groups. Use it when every authenticated user is treated as authorized |
 | `WithLDAPErrorHandlers(h AuthErrorHandlers)` | Override default error responses |
 
 **Lifecycle:** Call `ldapProvider.Close()` on server shutdown to drain the connection pool and release Windows credentials used for the LDAP bind.
@@ -237,11 +291,16 @@ The `ErrUserNotFound` / `ErrLDAPLookup` split is the one that matters for an aut
 
 `Middleware` and `Groups` share one pool and one `Close`; using both on the same provider is expected.
 
+**Load on the directory.** The provider does not cache results: every request that reaches the middleware without groups already in its context costs at least two directory searches. Cache groups per session and restore them with `SetUserGroups`, as [sec-win-server](examples/sec-win-server/main.go) does. As a backstop, at most 32 lookups run at once by default; further ones wait for a free slot, so a burst of requests cannot open an unbounded number of connections to the domain controller. Change the limit with `WithLDAPMaxConcurrentLookups`.
+
+> [!IMPORTANT]
+> **Changed behaviour.** Earlier versions had no limit and opened a new connection for every lookup that found the pool empty. A deployment that runs more than 32 lookups at the same moment will now see the excess wait. Raise the limit, or pass `WithLDAPMaxConcurrentLookups(0)` to restore the old behaviour.
+
 ### Outbound Authentication (Client)
 
 Authenticate requests *to* another service as the calling process's own Windows identity — for a service, the account it runs under. No keytab, no stored password, and no user impersonation.
 
-- `NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.RoundTripper, io.Closer, error)` — Kerberos (SPNEGO) against `spn`, e.g. `HTTP/api.example.local`. Handles multi-leg negotiation and verifies the server's mutual authentication token when one is returned. Pass `WithNTLMFallback` to also attempt NTLM-within-SPNEGO when the server rejects Kerberos with a bare 401, matching browser behaviour.
+- `NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.RoundTripper, io.Closer, error)` — Kerberos (SPNEGO) against `spn`, e.g. `HTTP/api.example.local`. Handles multi-leg negotiation. If the server returns a mutual authentication token it is verified and a failure aborts the request; a response without one is accepted, so the server's identity rests on TLS certificate validation — do not disable it. Pass `WithNTLMFallback` to also attempt NTLM-within-SPNEGO when the server rejects Kerberos with a bare 401, matching browser behaviour.
 
 Credentials are acquired up front so a misconfigured account fails at startup rather than on the first request; call `Close()` on the returned `io.Closer` on shutdown.
 
@@ -249,6 +308,13 @@ Credentials are acquired up front so a misconfigured account fails at startup ra
 | --- | --- |
 | `WithClientBaseTransport(rt http.RoundTripper)` | RoundTripper that sends the authenticated requests |
 | `WithNTLMFallback()` | Fall back to NTLM-within-SPNEGO when the server rejects Kerberos with a bare 401; also switches the default base transport to one that pins connections and disables HTTP/2 |
+| `WithClientAllowedHosts(hosts ...string)` | Hosts (without port) that may receive credentials, replacing the default of the host named in the SPN |
+| `WithClientAllowInsecureHTTP()` | Also authenticate over plain `http://`. Local testing only: tokens are exposed to anyone on the network path |
+
+**Where credentials go.** The transport only authenticates requests to the host named in the SPN, and only over `https://`. Anything else — a redirect to another host, or an `http://` URL — is still sent, but with no credentials, so a redirect cannot carry the service account's identity to a host you did not name. If your URL's host differs from the SPN's (an alias, a CNAME, an IP address), list it with `WithClientAllowedHosts`. An SPN with no host part (not of the form `class/host`) is rejected unless `WithClientAllowedHosts` is given.
+
+> [!IMPORTANT]
+> **Changed behaviour.** Earlier versions sent credentials with every request regardless of host or scheme. Callers that relied on that — `http://` URLs, or a URL host that is not the SPN's host — now reach the server unauthenticated (typically a `401`) until they add `WithClientAllowInsecureHTTP` or `WithClientAllowedHosts`.
 
 ```go
 rt, closer, err := gwim.NewNegotiateTransport("HTTP/api.example.local")
@@ -269,6 +335,8 @@ Build requests that carry a body with `http.NewRequest` and a `*bytes.Reader`, `
 
 - `User(r *http.Request) (string, bool)` — Returns the authenticated username from the request context.
 - `SetUser(r *http.Request, username string) *http.Request` — Injects a username into the request context. If a username is already present when the SSPI middleware runs, authentication is skipped — use this to restore a session without re-running SSPI.
+- `UserDomain(r *http.Request) (string, bool)` — Returns the domain the user authenticated from, lower-cased: the Kerberos realm (`corp.example.com`) or the NTLM NetBIOS domain (`corp`). `ok` is `false` when none was recorded, e.g. on a session resumed with `SetUser` alone.
+- `SetUserDomain(r *http.Request, domain string) *http.Request` — Injects the user's domain into the request context. Store it in your session next to the username and restore it with `SetUser` so `UserDomain` keeps working on resumed requests.
 - `UserGroups(r *http.Request) ([]string, bool)` — Returns the user's group memberships from the request context as LDAP Distinguished Names (DNs), e.g. `CN=AppAdmins,OU=Groups,DC=corp,DC=local`.
 - `SetUserGroups(r *http.Request, groups []string) *http.Request` — Injects group memberships into the request context. If groups are already present when the LDAP middleware runs, the LDAP lookup is skipped — use this to restore cached groups from a session.
 - `UserAttributes(r *http.Request) (map[string][]string, bool)` — Returns the AD attributes requested with `WithLDAPUserAttributes`, keyed by a lower-cased name. `ok` is `true` once the LDAP middleware or `SetUserAttributes` has run, even if the map is empty.
@@ -276,12 +344,13 @@ Build requests that carry a body with `http.NewRequest` and a `*bytes.Reader`, `
 - `UserMail(r *http.Request) (string, bool)` — Shorthand for `UserAttribute(r, "mail")` — the user's real AD email address. Requires `WithLDAPUserAttributes("mail", …)`.
 - `SetUserAttributes(r *http.Request, attrs map[string][]string) *http.Request` — Injects AD attributes into the request context. Like `SetUserGroups`, present values let the LDAP middleware skip its lookup — cache and restore them **together with** the groups so a resumed request never has one without the other.
 
-Use `SetUser`, `SetUserGroups` and (if used) `SetUserAttributes` together to restore a previously authenticated identity from a session store, avoiding re-authentication and LDAP lookups on every request:
+Use `SetUser`, `SetUserDomain`, `SetUserGroups` and (if used) `SetUserAttributes` together to restore a previously authenticated identity from a session store, avoiding re-authentication and LDAP lookups on every request:
 
 ```go
 // In your session middleware, before the SSPI middleware runs:
 if sessionUser, ok := getSession(r); ok {
-    r = gwim.SetUser(r, sessionUser)
+    r = gwim.SetUser(r, sessionUser.Username)
+    r = gwim.SetUserDomain(r, sessionUser.Domain)
     r = gwim.SetUserGroups(r, sessionUser.Groups)
     r = gwim.SetUserAttributes(r, sessionUser.Attributes) // if WithLDAPUserAttributes is set
 }
@@ -295,6 +364,11 @@ See [sec-win-server/main.go](examples/sec-win-server/main.go) for a full working
 
 - `GetCertificateFunc(certSubject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error)` — Like `GetWin32Cert` but returns a `tls.Config.GetCertificate` callback that transparently refreshes the certificate in the background when it is within `refreshThreshold` of expiry, enabling zero-downtime rotation. Pass `DefaultRefreshThreshold` and `DefaultRetryInterval` for standard values. Call `Close()` on the returned `io.Closer` after `http.Server.Shutdown` returns.
 
+- `GetWin32CertExact(certSubject string, store CertStore) (*CertificateSource, error)` and `GetCertificateFuncExact(certSubject string, store CertStore, refreshThreshold, retryInterval time.Duration) (...)` — The same as the two functions above, but `certSubject` must be the certificate's common name or one of its DNS names, in full (case-insensitive). The whole store is examined, so a certificate with no subject that carries its names only as subject alternative names is found, and a certificate whose subject merely contains the name is ignored. When several certificates carry the name — a renewed one beside the one it replaces — the one expiring last that validates is used. **Prefer these.**
+
+> [!WARNING]
+> **`GetWin32Cert` and `GetCertificateFunc` match loosely.** The Windows store is searched with a case-insensitive *substring* match on the whole subject, and the first certificate found is used. `localhost` also matches a certificate issued to `notlocalhost.example`, and when a renewed certificate sits beside the one it replaces, either may be picked — in which case rotation never takes effect. The certificate still has to pass validation, so the risk is serving the wrong certificate, not an untrusted one. Use the `Exact` variants, which examine every certificate in the store and are not affected by either problem.
+
 ### Error Handling (`AuthErrorHandlers`)
 
 Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHandlers` struct to customize error responses. Each field is an `AuthErrorHandler func(w http.ResponseWriter, r *http.Request, err error)`:
@@ -305,6 +379,8 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 | `OnInvalidToken` | The base64 token from the client is malformed |
 | `OnAuthFailed` | An error occurs during the SSPI/GSSAPI token exchange |
 | `OnIdentityError` | The username cannot be retrieved after successful auth |
+| `OnDomainNotAllowed` | The client authenticated, but its domain is not in the `WithAllowedDomains` list (default: `403 Forbidden`) |
+| `OnUserNotFound` | `WithLDAPRejectUnknownUsers` is set and the directory does not know the user, or the account is disabled (default: `403 Forbidden`) |
 | `OnLdapConnectionError` | A connection to the LDAP server cannot be established |
 | `OnLdapLookupError` | An error occurs during an LDAP search or lookup |
 | `OnGeneralError` | Catch-all: fills in for any of the above handlers that is not explicitly set |
@@ -312,6 +388,48 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 If no options are provided, sensible defaults are used (plain-text HTTP error responses).
 
 Requests do not progress to the next request hander in the chain once an error has occurred.  The error handler is executed and control is sent back up the request hander chain (i.e. the earlier handlers).
+
+## Security Considerations
+
+Windows integrated authentication behaves differently from a login form in ways that are easy to miss. Read these before putting a `gwim` application in front of users.
+
+### Cross-site requests (CSRF)
+
+A browser attaches Windows credentials **automatically** to sites in its intranet zone — including on requests that a different site causes it to send. A hostile page can therefore submit a form to your application and the request arrives authenticated as whoever is looking at that page.
+
+`SameSite` cookies do not protect you here. If the cross-site request arrives without your session cookie, the browser simply answers the `401` with a `Negotiate` header and the SSPI middleware accepts it. `gwim` does not block these requests itself; put a cross-origin check in front of the whole chain:
+
+```go
+handler = sspiProvider.Middleware(mux)
+// Outermost: runs before authentication.
+handler = http.NewCrossOriginProtection().Handler(handler) // Go 1.25+
+```
+
+`http.CrossOriginProtection` rejects cross-origin requests that use a state-changing method (`POST`, `PUT`, `PATCH`, `DELETE`). It lets `GET`, `HEAD` and `OPTIONS` through, so **handlers for those methods must never change state**. Requests from non-browser clients, which send neither `Origin` nor `Sec-Fetch-Site`, are also let through. On older Go versions, check `Origin` / `Sec-Fetch-Site` yourself or use per-request tokens.
+
+### Whose account is it?
+
+`User` returns the account name without its domain, and Windows will authenticate anyone from a domain the server trusts, as well as local accounts on the server. Use `WithAllowedDomains` unless only one domain can ever reach you. See the warning under [Authentication](#authentication).
+
+### Relayed logins
+
+An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. `WithChannelBinding` with `ConfigureChannelBinding` stops this by tying each login to your TLS certificate; it is off by default. NTLM is the more exposed of the two protocols and is intended here for local development only.
+
+### Outbound credentials
+
+`NewNegotiateTransport` sends the service account's credentials only to the host named in the SPN, and only over `https://`. Do not disable TLS certificate verification on its base transport: when the server returns no mutual-authentication token, the certificate is the only thing identifying the server. `WithNTLMFallback` lets the server choose NTLM by answering with a bare `401`; enable it only for targets that need it.
+
+### Disabled and deleted accounts
+
+Authentication proves who the caller is, not that the account is still in good standing. A Kerberos ticket issued before an account was disabled keeps working until it expires (typically up to ten hours), and so does any session your application issued. By default the LDAP middleware does not block such a user: it passes the request on with an empty group list, leaving the decision to your group checks. If your application treats every authenticated user as authorized, pass `WithLDAPRejectUnknownUsers` so the middleware refuses them. That check runs only when the middleware actually queries the directory — a request whose groups you restored from a session with `SetUserGroups` skips it — so keep the group cache and session lifetimes short.
+
+### The request context is the source of truth
+
+`SetUser` marks a request as authenticated: the SSPI middleware skips any request that already carries a username. Call it only from session code you trust, with a username that came from an earlier successful authentication, and never from a value the client supplied.
+
+### Error handlers
+
+The `err` passed to an `AuthErrorHandler` can contain directory details such as user distinguished names and server addresses. Log it; do not send it to the client.
 
 ## Integration Testing
 

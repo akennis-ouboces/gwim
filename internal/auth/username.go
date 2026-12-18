@@ -12,11 +12,22 @@ import "strings"
 // - Kerberos/UPN formats: "user@REALM.COM" -> "user"
 // - NTLM/NetBIOS formats: "DOMAIN\user" -> "user"
 func NormalizeUsername(username string) string {
-	if strings.Contains(username, "@") {
-		username = strings.Split(username, "@")[0]
-	} else if strings.Contains(username, "\\") {
-		parts := strings.Split(username, "\\")
-		username = parts[len(parts)-1]
+	_, user := SplitPrincipal(username)
+	return user
+}
+
+// SplitPrincipal splits the principal name SSPI reports for a client into its
+// domain (or realm) and user parts, both lower-cased. It handles:
+// - Kerberos/UPN formats: "user@REALM.COM" -> ("realm.com", "user")
+// - NTLM/NetBIOS formats: "DOMAIN\user" -> ("domain", "user")
+// A bare name yields an empty domain.
+func SplitPrincipal(name string) (domain, user string) {
+	if i := strings.Index(name, "@"); i >= 0 {
+		user, domain = name[:i], name[i+1:]
+	} else if i := strings.LastIndex(name, "\\"); i >= 0 {
+		domain, user = name[:i], name[i+1:]
+	} else {
+		user = name
 	}
-	return strings.ToLower(username)
+	return strings.ToLower(domain), strings.ToLower(user)
 }

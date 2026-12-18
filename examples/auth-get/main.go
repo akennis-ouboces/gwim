@@ -9,7 +9,20 @@
 //
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --spn HTTP/ca01.corp.local
+//	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --ntlm-fallback
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --insecure
+//	go run ./examples/auth-get --url http://localhost:8080/ --allow-http
+//
+// The tool is deliberately conservative about where the calling account's
+// credentials go:
+//
+//   - Credentials are only sent to the host in --url.
+//   - Kerberos only, unless --ntlm-fallback is given. With it, a server that
+//     answers the Kerberos attempt with a bare 401 is offered an NTLM exchange.
+//   - Redirects are not followed; a 3xx response is printed with its Location.
+//   - Plain http:// URLs are refused unless --allow-http is given.
+//   - --insecure turns off TLS certificate verification, which is the only
+//     thing identifying the server; it prints a warning.
 package main
 
 import (
@@ -20,6 +33,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 
 	"github.com/akennis/gwim"
@@ -30,6 +44,8 @@ func main() {
 	spn        := flag.String("spn",          "", "Kerberos SPN (default: HTTP/<host>)")
 	insecure   := flag.Bool("insecure",       false, "Skip TLS certificate verification")
 	noAuthTest := flag.Bool("no-auth-test",   false, "Send request with no credentials to verify the server rejects it")
+	allowHTTP  := flag.Bool("allow-http",     false, "Send credentials over plain http:// (they are exposed to anyone on the network path)")
+	ntlmFallback := flag.Bool("ntlm-fallback", false, "Also offer NTLM when the server rejects Kerberos with a bare 401 (the server, or anyone impersonating it, then receives an NTLM exchange for this account)")
 	flag.Parse()
 
 	if *target == "" {
@@ -43,18 +59,44 @@ func main() {
 		*spn = "HTTP/" + u.Hostname()
 	}
 
+	if *insecure && !*noAuthTest {
+		fmt.Fprintln(os.Stderr, "WARNING: --insecure disables TLS certificate verification. Nothing then proves which server receives this account's credentials; anyone on the network path can pose as it.")
+	}
+
 	base := baseTransport(*insecure)
+
+	// Never follow redirects. The transport would not send credentials to
+	// another host anyway, but a tool for inspecting one endpoint should show
+	// what that endpoint answered, not what it pointed to.
+	noRedirects := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	var client *http.Client
 	if *noAuthTest {
-		client = &http.Client{Transport: base, Timeout: 15 * time.Second}
+		client = &http.Client{Transport: base, Timeout: 15 * time.Second, CheckRedirect: noRedirects}
 	} else {
-		rt, closer, err := gwim.NewNegotiateTransport(*spn, gwim.WithNTLMFallback(), gwim.WithClientBaseTransport(base))
+		// The transport only sends credentials to the hosts it is told about;
+		// name the URL's host so a custom --spn that differs from it still works.
+		opts := []gwim.ClientTransportOption{
+			gwim.WithClientBaseTransport(base),
+			gwim.WithClientAllowedHosts(u.Hostname()),
+		}
+		// NTLM fallback lets the server pick NTLM simply by answering 401, so
+		// it is only enabled on request.
+		if *ntlmFallback {
+			opts = append(opts, gwim.WithNTLMFallback())
+		}
+		if u.Scheme != "https" {
+			if !*allowHTTP {
+				log.Fatalf("refusing to send credentials over %s://; use an https URL, or pass --allow-http for local testing", u.Scheme)
+			}
+			opts = append(opts, gwim.WithClientAllowInsecureHTTP())
+		}
+		rt, closer, err := gwim.NewNegotiateTransport(*spn, opts...)
 		if err != nil {
 			log.Fatalf("failed to create transport: %v", err)
 		}
 		defer closer.Close() //nolint:errcheck
-		client = &http.Client{Transport: rt, Timeout: 15 * time.Second}
+		client = &http.Client{Transport: rt, Timeout: 15 * time.Second, CheckRedirect: noRedirects}
 	}
 
 	resp, err := client.Get(*target)
@@ -71,6 +113,12 @@ func main() {
 	fmt.Printf("Status : %s\n", resp.Status)
 	if h := resp.Header.Get("WWW-Authenticate"); h != "" {
 		fmt.Printf("WWW-Auth: %s\n", h)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		fmt.Printf("Location: %s (not followed)\n", resp.Header.Get("Location"))
+	}
+	if resp.StatusCode == http.StatusUnauthorized && !*noAuthTest && !*ntlmFallback {
+		fmt.Println("Hint   : Kerberos was rejected. Check --spn, or retry with --ntlm-fallback if the server only accepts NTLM.")
 	}
 	if len(body) > 0 {
 		fmt.Printf("\n%s\n", body)

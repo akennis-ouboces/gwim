@@ -11,6 +11,8 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/akennis/gwim"
 )
@@ -18,22 +20,26 @@ import (
 func main() {
 	// CLI flags for configuration
 	serverAddr := flag.String("server-addr", "localhost:8443", "The address[:port] the server will listen on")
-	certSubject := flag.String("cert-subject", "localhost", "The subject of the certificate to use")
+	certSubject := flag.String("cert-subject", "localhost", "The certificate's full Common Name or one of its DNS names (exact match, case-insensitive; run examples/list-certs to see the names in the store)")
 	certFromCurrentUser := flag.Bool("cert-from-current-user", false, "Whether to pull the certificate from the CurrentUser store instead of LocalMachine")
 	useNTLM := flag.Bool("use-ntlm", false, "Use NTLM instead of Kerberos for authentication (required for non-domain or localhost scenarios)")
 	ldapAddress := flag.String("ldap-address", "", "The address of the LDAP server")
 	ldapUsersDN := flag.String("ldap-users-dn", "", "The DN for users in the LDAP server")
 	ldapServiceAccountSPN := flag.String("ldap-service-account-spn", "", "The SPN for the service account in the LDAP server")
+	allowedDomains := flag.String("allowed-domains", "", "Comma-separated domains users may authenticate from, e.g. \"CORP,corp.example.com\" (list both the NetBIOS and DNS forms). Empty accepts any trusted domain")
 	flag.Parse()
 
-	if err := runMinServer(*serverAddr, *certSubject, *certFromCurrentUser, *useNTLM, *ldapAddress, *ldapUsersDN, *ldapServiceAccountSPN); err != nil {
+	if err := runMinServer(*serverAddr, *certSubject, *certFromCurrentUser, *useNTLM, *ldapAddress, *ldapUsersDN, *ldapServiceAccountSPN, *allowedDomains); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM bool, ldapAddress, ldapUsersDN, ldapServiceAccountSPN string) error {
-	if ldapAddress == "" || ldapUsersDN == "" || ldapServiceAccountSPN == "" {
-		log.Println("Warning: LDAP flags not set, group provider will be disabled.")
+func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM bool, ldapAddress, ldapUsersDN, ldapServiceAccountSPN, allowedDomains string) error {
+	// The group provider needs all three LDAP flags; with any missing it is
+	// left out rather than failing startup.
+	ldapEnabled := ldapAddress != "" && ldapUsersDN != "" && ldapServiceAccountSPN != ""
+	if !ldapEnabled {
+		log.Println("Warning: LDAP flags not all set, group provider will be disabled.")
 	}
 
 	// Initialize router
@@ -45,12 +51,15 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 	log.Println("AUTHN/Z: Configuring middleware chain...")
 
 	// LDAP Group Provider (Optional): Enriches context with group info.
-	if ldapAddress != "" {
+	if ldapEnabled {
 		ldapProvider, err := gwim.NewLDAPProvider(
 			gwim.WithLDAPAddress(ldapAddress),
 			gwim.WithLDAPUsersDN(ldapUsersDN),
 			gwim.WithLDAPServiceAccountSPN(ldapServiceAccountSPN),
-			gwim.WithLDAPErrorHandlers(gwim.AuthErrorHandlers{OnGeneralError: onMinAuthError}),
+			// This example treats every authenticated user as authorized, so
+			// refuse accounts the directory no longer knows or has disabled.
+			gwim.WithLDAPRejectUnknownUsers(),
+			gwim.WithLDAPErrorHandlers(minLDAPErrorHandlers),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to create LDAP provider: %w", err)
@@ -65,7 +74,12 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 	if useNTLM {
 		sspiOpts = append(sspiOpts, gwim.WithNTLM())
 	}
-	sspiOpts = append(sspiOpts, gwim.WithSSPIErrorHandlers(gwim.AuthErrorHandlers{OnGeneralError: onMinAuthError}))
+	// Without an allow-list, a same-named user from any other trusted domain
+	// (or a local account on this machine) is indistinguishable by username.
+	if allowedDomains != "" {
+		sspiOpts = append(sspiOpts, gwim.WithAllowedDomains(strings.Split(allowedDomains, ",")...))
+	}
+	sspiOpts = append(sspiOpts, gwim.WithSSPIErrorHandlers(minSSPIErrorHandlers))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create SSPI provider: %w", err)
@@ -73,19 +87,29 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 	handler = sspiProvider.Middleware(handler)
 	log.Println("AUTHN/Z: --> Applied SSPI handler (Kerberos/NTLM)")
 
-	// GetWin32Cert fetches the cert from the Windows store once at startup so
+	// Cross-Origin Protection: the outermost handler. A browser attaches
+	// Windows credentials automatically, including to requests that another
+	// site makes it send, so reject cross-origin state-changing requests
+	// (POST, PUT, DELETE, ...) before any authentication happens. GET and HEAD
+	// are let through and must therefore never change state.
+	handler = http.NewCrossOriginProtection().Handler(handler)
+	log.Println("AUTHN/Z: --> Applied cross-origin protection (outermost)")
+
+	// GetWin32CertExact fetches the cert from the Windows store once at startup so
 	// that any configuration error (wrong subject, expired cert, etc.) is caught
-	// here rather than on the first TLS handshake.
+	// here rather than on the first TLS handshake. The Exact variant only accepts
+	// a certificate whose Common Name or DNS name is exactly certSubject; plain
+	// GetWin32Cert takes the first certificate whose subject merely contains it.
 	// Notes:
 	// 1. resource cleanup not performed explicitly - cleaned by OS on proc exit
 	// see examples/sec-win-server/main.go for explicit server shutdown and resource cleanup
-	// 2. for zero downtime certificate rotation use gwim.GetCertificateFunc
+	// 2. for zero downtime certificate rotation use gwim.GetCertificateFuncExact
 	// see examples/sec-win-server/main.go for a usage reference
 	certStore := gwim.CertStoreLocalMachine
 	if certFromCurrentUser {
 		certStore = gwim.CertStoreCurrentUser
 	}
-	certSource, err := gwim.GetWin32Cert(certSubject, certStore)
+	certSource, err := gwim.GetWin32CertExact(certSubject, certStore)
 	if err != nil {
 		return fmt.Errorf("failed to load TLS certificate %q: %w", certSubject, err)
 	}
@@ -97,6 +121,12 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 			Certificates: []tls.Certificate{certSource.Certificate},
 			MinVersion:   tls.VersionTLS13,
 		},
+		// Bound how long a client may take to send its request headers and how
+		// long an idle keep-alive connection is held, so slow or silent clients
+		// cannot tie up connections indefinitely. MaxHeaderBytes is left at its
+		// default: Kerberos tokens for users in many groups are large.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	// NTLM requires specific connection handling on Windows.
@@ -111,25 +141,49 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 	return nil
 }
 
-func onMinAuthError(w http.ResponseWriter, r *http.Request, err error) {
-	log.Printf("AUTHN/Z: [%s] Authentication failed: %v", r.RemoteAddr, err)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusUnauthorized)
-	data := struct {
-		Error string
-	}{
-		Error: err.Error(),
+// minErrorPage returns an error handler that logs the error for the operator and
+// answers the client with a fixed page. The error itself is never sent to the
+// client: it can carry directory details such as user distinguished names and
+// server addresses, and it is produced before the caller has been authenticated.
+func minErrorPage(status int, title, message string) gwim.AuthErrorHandler {
+	return func(w http.ResponseWriter, r *http.Request, err error) {
+		log.Printf("AUTHN/Z: [%s] %s (%d): %v", r.RemoteAddr, title, status, err)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		data := struct {
+			Title   string
+			Message string
+		}{title, message}
+		if templateErr := minErrorTemplate.Execute(w, data); templateErr != nil {
+			log.Printf("ERROR: failed to execute error handler template: %v", templateErr)
+		}
 	}
-	if templateErr := minErrorTemplate.Execute(w, data); templateErr != nil {
-		log.Printf("ERROR: failed to execute error handler template: %v", templateErr)
-	}
+}
+
+// minSSPIErrorHandlers are the responses for failures in the SSPI middleware.
+// OnGeneralError covers the ordinary challenge/response 401s; the two cases
+// that are not a failed login get their own status.
+var minSSPIErrorHandlers = gwim.AuthErrorHandlers{
+	OnGeneralError:     minErrorPage(http.StatusUnauthorized, "Authentication Failed", "We could not sign you in with your Windows account."),
+	OnInvalidToken:     minErrorPage(http.StatusBadRequest, "Bad Request", "The sign-in request was malformed."),
+	OnIdentityError:    minErrorPage(http.StatusInternalServerError, "Sign-in Error", "You were signed in, but your identity could not be read. Please try again."),
+	OnDomainNotAllowed: minErrorPage(http.StatusForbidden, "Access Denied", "Accounts from your domain are not permitted to use this application."),
+}
+
+// minLDAPErrorHandlers are the responses for failures in the LDAP middleware. A
+// directory problem is an outage on our side, not a failed login, so it is a
+// 503 rather than a 401.
+var minLDAPErrorHandlers = gwim.AuthErrorHandlers{
+	OnGeneralError: minErrorPage(http.StatusServiceUnavailable, "Service Unavailable", "Your account could not be looked up right now. Please try again shortly."),
+	OnUnauthorized: minErrorPage(http.StatusUnauthorized, "Authentication Failed", "We could not sign you in with your Windows account."),
+	OnUserNotFound: minErrorPage(http.StatusForbidden, "Access Denied", "Your account is not permitted to use this application."),
 }
 
 var minErrorTemplate = template.Must(template.New("error").Parse(`
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Authentication Error</title>
+    <title>{{.Title}}</title>
     <style>
         body { font-family: sans-serif; text-align: center; padding-top: 50px; }
         .error-box { display: inline-block; border: 1px solid #ff0000; padding: 20px; border-radius: 5px; background: #fff5f5; }
@@ -138,9 +192,8 @@ var minErrorTemplate = template.Must(template.New("error").Parse(`
 </head>
 <body>
     <div class="error-box">
-        <h1>Authentication Failed</h1>
-        <p>An error occurred while trying to authenticate you.</p>
-        <p><strong>Details:</strong> {{.Error}}</p>
+        <h1>{{.Title}}</h1>
+        <p>{{.Message}}</p>
     </div>
 </body>
 </html>

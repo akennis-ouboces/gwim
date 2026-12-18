@@ -13,5 +13,7 @@ const (
 	ContextKeyUserGroups     contextKey = "userGroups"
 	ContextKeyUserAttributes contextKey = "userAttributes"
 	ContextKeyUsername       contextKey = "username"
+	ContextKeyUserDomain     contextKey = "userDomain"
 	ContextKeyConnID         contextKey = "connId"
+	ContextKeyServerCert     contextKey = "serverCert"
 )

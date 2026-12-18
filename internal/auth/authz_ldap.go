@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -79,6 +81,16 @@ type LdapServerInfo struct {
 	// a lower-cased attribute name. distinguishedName is always read and need
 	// not be listed here.
 	UserAttributes []string
+	// RejectUnknownUsers makes the middleware refuse a user the directory does
+	// not know, has disabled, or finds ambiguous, instead of passing the
+	// request on with an empty group set. It does not affect Groups, which
+	// always reports such a user as ErrUserNotFound.
+	RejectUnknownUsers bool
+	// MaxConcurrentLookups caps how many lookups may be in progress at once,
+	// and with it how many connections can be open to the directory. Further
+	// lookups wait for a free slot until their context ends. Zero or less
+	// means no cap.
+	MaxConcurrentLookups int
 }
 
 // userDirectory is the directory data resolved for one authenticated user: the
@@ -168,7 +180,7 @@ func connect(l LdapServerInfo) (ldapClient, error) {
 	var cbt []byte
 	state, ok := conn.TLSConnectionState()
 	if ok && len(state.PeerCertificates) > 0 {
-		cbt, err = createChannelBindings(state.PeerCertificates[0].Raw)
+		cbt, err = createChannelBindings(state.PeerCertificates[0])
 		if err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("failed to create channel bindings: %w", err)
@@ -184,9 +196,24 @@ func connect(l LdapServerInfo) (ldapClient, error) {
 	return &ldapWrapper{conn}, nil
 }
 
-func createChannelBindings(certRaw []byte) ([]byte, error) {
-	h := sha256.Sum256(certRaw)
-	appData := append([]byte("tls-server-end-point:"), h[:]...)
+// createChannelBindings builds the GSS channel bindings structure carrying the
+// "tls-server-end-point" binding for cert (RFC 5929 section 4.1): a hash of
+// the certificate using the hash of its own signature algorithm, except that
+// MD5 and SHA-1 are replaced by SHA-256.
+func createChannelBindings(cert *x509.Certificate) ([]byte, error) {
+	var digest []byte
+	switch cert.SignatureAlgorithm {
+	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
+		h := sha512.Sum384(cert.Raw)
+		digest = h[:]
+	case x509.SHA512WithRSA, x509.ECDSAWithSHA512, x509.SHA512WithRSAPSS:
+		h := sha512.Sum512(cert.Raw)
+		digest = h[:]
+	default:
+		h := sha256.Sum256(cert.Raw)
+		digest = h[:]
+	}
+	appData := append([]byte("tls-server-end-point:"), digest...)
 
 	hdr := gssChannelBindings{
 		ApplicationDataLen:    uint32(len(appData)),
@@ -386,6 +413,10 @@ type GroupLookup struct {
 	opts AuthErrorHandlers
 	pool ldapPool
 
+	// sem holds one token per lookup in progress, capping them at
+	// info.MaxConcurrentLookups. nil means no cap.
+	sem chan struct{}
+
 	// mu guards closed and serializes it against put, so a connection
 	// returned by a lookup that is still in flight when Close runs can never
 	// be pushed into the pool after Close has finished draining it — which
@@ -398,7 +429,11 @@ type GroupLookup struct {
 // dialed lazily; nothing contacts the directory until the first lookup.
 func NewGroupLookup(info LdapServerInfo, opts AuthErrorHandlers) *GroupLookup {
 	opts.ApplyGeneralError()
-	return &GroupLookup{info: info, opts: opts, pool: make(ldapPool, ldapPoolSize)}
+	g := &GroupLookup{info: info, opts: opts, pool: make(ldapPool, ldapPoolSize)}
+	if info.MaxConcurrentLookups > 0 {
+		g.sem = make(chan struct{}, info.MaxConcurrentLookups)
+	}
+	return g
 }
 
 // Close drains the connection pool, closing every idle connection, and marks
@@ -444,8 +479,23 @@ func (g *GroupLookup) put(conn ldapClient, createdAt time.Time) {
 // background lookup to keep piling connections and searches onto the
 // directory.
 //
-// Every error wraps ErrLDAPConnection or ErrLDAPLookup.
+// When MaxConcurrentLookups is set, the lookup first waits for a free slot.
+// Without that, every lookup that finds the pool empty dials its own
+// connection and binds, so a burst of requests becomes an equal burst of TLS
+// handshakes and Kerberos binds against the directory. A caller whose ctx ends
+// while it waits gets ctx.Err() and never touches the directory.
+//
+// Every error wraps ErrLDAPConnection or ErrLDAPLookup, or is ctx.Err().
 func (g *GroupLookup) directory(ctx context.Context, username string) (userDirectory, error) {
+	if g.sem != nil {
+		select {
+		case g.sem <- struct{}{}:
+		case <-ctx.Done():
+			return userDirectory{}, ctx.Err()
+		}
+		defer func() { <-g.sem }()
+	}
+
 	var conn ldapClient
 	var createdAt time.Time
 	fromPool := false
@@ -587,9 +637,16 @@ func (g *GroupLookup) Middleware(next http.Handler) http.Handler {
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrUserNotFound):
-			// An account the directory does not know has no memberships. Let it
-			// through with an empty set so authorization downstream denies it;
-			// a deleted or disabled account is not a server error.
+			// A deleted or disabled account is not a server error. When asked
+			// to, refuse it outright - for applications that treat every
+			// authenticated user as authorized.
+			if g.info.RejectUnknownUsers {
+				g.opts.GetOnUserNotFound()(w, r, err)
+				return
+			}
+			// Otherwise an account the directory does not know has no
+			// memberships: let it through with an empty set so authorization
+			// downstream denies it.
 			dir = userDirectory{groups: []string{}, attributes: map[string][]string{}}
 		case errors.Is(err, ErrLDAPConnection):
 			g.opts.GetOnLdapConnectionError()(w, r, err)

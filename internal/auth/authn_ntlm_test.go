@@ -23,9 +23,12 @@ type mockNtlmServerContext struct {
 	updateErrs    []error
 	updateIndex   int
 	releaseCalled bool
+	releases      int
+	inputBuffers  uint32 // buffers in the most recent Update input
 }
 
 func (m *mockNtlmServerContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
+	m.inputBuffers = inDesc.BuffersCount
 	if outDesc != nil && outDesc.Buffers != nil {
 		outDesc.Buffers.BufferSize = 0
 	}
@@ -39,6 +42,7 @@ func (m *mockNtlmServerContext) Update(outDesc, inDesc *sspi.SecBufferDesc) erro
 
 func (m *mockNtlmServerContext) Release() error {
 	m.releaseCalled = true
+	m.releases++
 	return nil
 }
 
@@ -53,9 +57,11 @@ func (m *mockNtlmServerContext) GetUsername() (string, error) {
 type mockNtlmProvider struct {
 	contexts []*mockNtlmServerContext
 	index    int
+	flags    uint32 // flags of the most recent NewServerContext call
 }
 
-func (m *mockNtlmProvider) NewServerContext(creds *sspi.Credentials) ntlmServerContext {
+func (m *mockNtlmProvider) NewServerContext(creds *sspi.Credentials, flags uint32) ntlmServerContext {
+	m.flags = flags
 	if m.index >= len(m.contexts) {
 		return nil
 	}
@@ -158,7 +164,7 @@ func TestNtlmAuthn(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			authCache := cache.New(1*time.Minute, 2*time.Minute)
-			handler := ntlmAuthn(nil, tt.mockProvider, authCache, DefaultAuthErrorHandlers())
+			handler := ntlmAuthn(nil, tt.mockProvider, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 			nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				username, _ := r.Context().Value(ContextKeyUsername).(string)
 				if username != tt.expectedUser {
@@ -219,7 +225,7 @@ func TestNtlmAuthn_CustomHandlers(t *testing.T) {
 
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
 		authCache := cache.New(1*time.Minute, 2*time.Minute)
-		handler := ntlmAuthn(nil, nil, authCache, opts)
+		handler := ntlmAuthn(nil, nil, authCache, opts, ServerAuthOptions{})
 		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
 		rr := httptest.NewRecorder()
 
@@ -232,19 +238,23 @@ func TestNtlmAuthn_CustomHandlers(t *testing.T) {
 }
 
 func TestNtlmAuthn_CacheEviction(t *testing.T) {
-	mockCtx := &mockNtlmServerContext{}
+	// The cache's janitor releases the context from its own goroutine, so the
+	// context used here keeps its bookkeeping in atomics.
+	mockCtx := &lockedNtlmContext{}
 	authCache := cache.New(1*time.Millisecond, 1*time.Millisecond)
 
 	// Setup eviction callback
-	np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{mockCtx}}
-	ntlmAuthn(nil, np, authCache, DefaultAuthErrorHandlers())
+	ntlmAuthn(nil, &fixedNtlmProvider{ctx: mockCtx}, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 
-	authCache.Set("N123", mockCtx, cache.DefaultExpiration)
+	authCache.Set("N123", &ntlmSession{ctx: mockCtx}, cache.DefaultExpiration)
 
 	// Wait for eviction
-	time.Sleep(5 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for mockCtx.releases.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 
-	if !mockCtx.releaseCalled {
-		t.Error("Expected SSPI context to be released upon cache eviction")
+	if n := mockCtx.releases.Load(); n != 1 {
+		t.Errorf("Expected SSPI context to be released once upon cache eviction, got %d", n)
 	}
 }

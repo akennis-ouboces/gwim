@@ -159,7 +159,7 @@ router.Use(sspiProvider.Middleware)
 **Lifecycle:** Call `sspiProvider.Close()` on server shutdown to release Windows credential handles.
 
 > [!NOTE]
-> **Kerberos should be used in production** as it is significantly more secure. NTLM support is included only to facilitate local development where the developer is hitting the server from a browser on the same host (a scenario where Kerberos loopback authentication does not work).
+> **Kerberos should be used in production** as it is significantly more secure. NTLM support is included only to facilitate local development where the developer is hitting the server from a browser on the same host (a scenario where Kerberos loopback authentication does not work). Without `WithNTLM` the middleware accepts Kerberos only: a Negotiate handshake that settles on NTLM is refused. A successful Kerberos response carries the server's mutual-authentication token in `WWW-Authenticate`, so clients can verify the server.
 
 #### `ConfigureNTLM`
 
@@ -167,7 +167,7 @@ router.Use(sspiProvider.Middleware)
 gwim.ConfigureNTLM(server *http.Server)
 ```
 
-Configures the `http.Server` with the `ConnContext` callback required for NTLM connection tracking. NTLM is connection-oriented — each TCP connection carries its own authentication state. This function assigns a unique ID to every connection so the NTLM handler can correlate the two-step token exchange across requests on the same keep-alive connection. **Only required when using NTLM; not needed for Kerberos.**
+Configures the `http.Server` with the `ConnContext` callback required for NTLM connection tracking. NTLM is connection-oriented — each TCP connection carries its own authentication state. This function assigns a unique ID to every connection so the NTLM handler can correlate the two-step token exchange across requests on the same keep-alive connection. **Required when using NTLM.** With Kerberos it is optional: most Kerberos handshakes finish in one leg, but one that SSPI leaves unfinished is continued only on a server configured with `ConfigureNTLM` (and only over HTTP/1.1); without it, such a handshake is refused.
 
 **NTLM and HTTP/2:** NTLM tokens are only accepted over HTTP/1.x, because HTTP/2 multiplexes requests over one connection and a handshake cannot be tied to it. HTTP/2 can stay enabled on the server — the `WWW-Authenticate: NTLM` challenge is still sent over it, and browsers respond by repeating the request over HTTP/1.1. A client that sends an NTLM token over HTTP/2 gets an authentication failure (`OnAuthFailed`).
 
@@ -372,10 +372,10 @@ Build requests that carry a body with `http.NewRequest` and a `*bytes.Reader`, `
 ### Request Context Helpers
 
 - `User(r *http.Request) (string, bool)` — Returns the authenticated username from the request context.
-- `SetUser(r *http.Request, username string) *http.Request` — Injects a username into the request context. If a username is already present when the SSPI middleware runs, authentication is skipped — use this to restore a session without re-running SSPI.
+- `SetUser(r *http.Request, username string) *http.Request` — Injects a username into the request context. A username alone is not a whole identity: the SSPI middleware skips authentication only for a request that carries both a username and a domain, and the LDAP middleware refuses a request without a domain. Use `SetIdentity` to resume a session.
 - `UserDomain(r *http.Request) (string, bool)` — Returns the domain the user authenticated from, lower-cased: the Kerberos realm (`corp.example.com`) or the NTLM NetBIOS domain (`corp`). `ok` is `false` when none was recorded, e.g. on a session resumed with `SetUser` alone.
 - `SetUserDomain(r *http.Request, domain string) *http.Request` — Injects the user's domain into the request context. Store it in your session next to the username and restore it along with `SetUser` (or use `SetIdentity`) so `UserDomain` keeps working on resumed requests.
-- `SetIdentity(r *http.Request, username, domain string) *http.Request` — `SetUser` and `SetUserDomain` in one call; the preferred way to resume a session. Without the domain, the LDAP middleware cannot reject a same-named account from a foreign domain (`PARTNER\alice` looks like `CORP\alice`).
+- `SetIdentity(r *http.Request, username, domain string) *http.Request` — `SetUser` and `SetUserDomain` in one call; the way to resume a session. Both are required: without the domain a same-named account from a foreign domain (`PARTNER\alice`) looks like yours (`CORP\alice`), so the request fails closed — the SSPI middleware authenticates it again and the LDAP middleware refuses it.
 - `UserGroups(r *http.Request) ([]string, bool)` — Returns the user's group memberships from the request context as LDAP Distinguished Names (DNs), e.g. `CN=AppAdmins,OU=Groups,DC=corp,DC=local`.
 - `SetUserGroups(r *http.Request, groups []string) *http.Request` — Injects group memberships into the request context. If groups are already present when the LDAP middleware runs, the LDAP lookup is skipped — use this to restore cached groups from a session.
 - `UserAttributes(r *http.Request) (map[string][]string, bool)` — Returns the AD attributes requested with `WithLDAPUserAttributes`, keyed by a lower-cased name. `ok` is `true` once the LDAP middleware or `SetUserAttributes` has run, even if the map is empty.
@@ -463,7 +463,7 @@ Authentication proves who the caller is, not that the account is still in good s
 
 ### The request context is the source of truth
 
-`SetUser` marks a request as authenticated: the SSPI middleware skips any request that already carries a username. Call it only from session code you trust, with a username that came from an earlier successful authentication, and never from a value the client supplied.
+`SetIdentity` marks a request as authenticated: the SSPI middleware skips any request that already carries a username and a domain. Call it only from session code you trust, with a username that came from an earlier successful authentication, and never from a value the client supplied.
 
 ### Error handlers
 

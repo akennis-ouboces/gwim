@@ -112,6 +112,7 @@ func TestNtlmAuthn(t *testing.T) {
 			name: "SkipIfAlreadyAuthenticated",
 			setupContext: func(r *http.Request) *http.Request {
 				ctx := context.WithValue(r.Context(), ContextKeyUsername, "existinguser")
+				ctx = context.WithValue(ctx, ContextKeyUserDomain, "corp")
 				return r.WithContext(ctx)
 			},
 			expectedStatus: http.StatusOK,

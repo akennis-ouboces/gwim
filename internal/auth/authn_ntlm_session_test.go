@@ -219,7 +219,7 @@ func TestNtlmAuthn_HTTP2(t *testing.T) {
 	t.Run("ResumedSessionUnaffected", func(t *testing.T) {
 		reached := false
 		req := asHTTP2(httptest.NewRequest("GET", "/", nil))
-		req = req.WithContext(context.WithValue(req.Context(), ContextKeyUsername, "alice"))
+		req = req.WithContext(withIdentity(req.Context(), "alice", "corp"))
 		rr := httptest.NewRecorder()
 		newHandler(&fixedNtlmProvider{}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true })).ServeHTTP(rr, req)
 		if !reached || rr.Code != http.StatusOK {

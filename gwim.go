@@ -57,10 +57,10 @@ func User(r *http.Request) (string, bool) {
 }
 
 // SetUser injects a username into the request context, normalising it first.
-// Use this to resume a session without re-running SSPI authentication.
-// SetUser restores the name only; use SetIdentity to restore the domain too,
-// without which the LDAP middleware cannot reject a same-named account from
-// another domain.
+// It restores the name only, which is not a whole identity: the SSPI
+// middleware authenticates a request that has a username but no domain again,
+// and the LDAP middleware refuses one. To resume a session without re-running
+// SSPI, use SetIdentity.
 // An empty username is stored as-is; User(r) will return ("", false) for it
 // since empty strings are treated as "no authenticated user."
 func SetUser(r *http.Request, username string) *http.Request {
@@ -92,12 +92,15 @@ func SetUserDomain(r *http.Request, domain string) *http.Request {
 }
 
 // SetIdentity restores a user's whole identity - the username and the domain
-// it authenticated from - in one call. Prefer it to SetUser when resuming a
-// session: the LDAP middleware rejects users of foreign domains before it
-// looks up the bare sAMAccountName, and it can only do so when the domain is
-// present. A session restored with SetUser alone leaves PARTNER\alice
-// indistinguishable from CORP\alice. Store UserDomain(r) in the session next
-// to User(r) and pass both here.
+// it authenticated from - in one call. Use it to resume a session without
+// re-running SSPI: store UserDomain(r) in the session next to User(r) and pass
+// both here.
+//
+// Both are required. A username without its domain cannot be told apart from
+// a same-named account of another domain (PARTNER\alice from CORP\alice), so
+// the request fails closed: the SSPI middleware authenticates it again, and
+// the LDAP middleware, which checks the domain before looking up the bare
+// sAMAccountName, refuses it. An empty domain therefore restores nothing.
 func SetIdentity(r *http.Request, username, domain string) *http.Request {
 	return SetUserDomain(SetUser(r, username), domain)
 }
@@ -882,7 +885,10 @@ func ConfigureChannelBinding(server *http.Server) error {
 // ConfigureNTLM sets the ConnContext on server so that each connection is
 // assigned a unique ID. This ID is required by the NTLM handler to correlate
 // the two-round token exchange across separate HTTP requests on the same
-// keep-alive connection. Only required when using NTLM authentication.
+// keep-alive connection. Required for NTLM. With Kerberos it lets a
+// Negotiate handshake that SSPI does not finish in one leg continue on the
+// connection; without it such a handshake is refused. Most Kerberos
+// handshakes finish in one leg.
 //
 // The NTLM middleware only accepts tokens over HTTP/1.x. HTTP/2 can stay
 // enabled on the server: the challenge is still sent over it, and browsers

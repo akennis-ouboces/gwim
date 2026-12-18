@@ -297,6 +297,7 @@ func TestLdapGroupProvider(t *testing.T) {
 		Address: "ldap.example.com:636",
 		UsersDN: "OU=Users,DC=example,DC=com",
 		Timeout: wantTimeout,
+		Domains: []string{"example"},
 	}
 
 	originalConnector := currentLdapConnector
@@ -339,8 +340,7 @@ func TestLdapGroupProvider(t *testing.T) {
 		handler := mw(nextHandler)
 
 		req := httptest.NewRequest("GET", "/", nil)
-		ctx := context.WithValue(req.Context(), ContextKeyUsername, "testuser")
-		req = req.WithContext(ctx)
+		req = req.WithContext(withIdentity(req.Context(), "testuser", "example"))
 
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)

@@ -742,9 +742,10 @@ func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, er
 // authenticated caller's group memberships into the request context under
 // ContextKeyUserGroups - and, when LdapServerInfo.UserAttributes is set, their
 // requested directory attributes under ContextKeyUserAttributes. It must run
-// after authentication has placed the username under ContextKeyUsername. When
-// authentication also recorded the user's domain under ContextKeyUserDomain, a
-// user from a domain the directory does not serve is handled as unknown to it.
+// after authentication has placed the username under ContextKeyUsername and
+// the user's domain under ContextKeyUserDomain. A request without a domain is
+// refused as unauthorized; a user from a domain the directory does not serve
+// is handled as unknown to it.
 func (g *GroupLookup) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// If the enriched values are already in the context, do nothing. When
@@ -764,9 +765,16 @@ func (g *GroupLookup) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// The domain authentication recorded, when there is one, keeps a user
-		// of another domain from being matched to a same-named account here.
+		// The domain authentication recorded keeps a user of another domain
+		// from being matched to a same-named account here. Without it that
+		// check cannot be made, so the request is refused rather than looked
+		// up by bare account name: fail closed. A resumed session must
+		// restore the domain with the username (gwim.SetIdentity).
 		domain, _ := r.Context().Value(ContextKeyUserDomain).(string)
+		if domain == "" {
+			g.opts.GetOnUnauthorized()(w, r, fmt.Errorf("user %q has no recorded domain; restore sessions with SetIdentity", username))
+			return
+		}
 		dir, err := g.directory(r.Context(), strings.ToLower(domain), username)
 		switch {
 		case err == nil:

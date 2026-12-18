@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/alexbrainman/sspi"
+	"github.com/patrickmn/go-cache"
 )
 
 // mockKerberosServerContext implements kerberosServerContext
@@ -33,20 +35,59 @@ func (m *mockKerberosServerContext) GetUsername() (string, error) {
 	return m.username, m.err
 }
 
-// mockKerberosProvider implements kerberosProvider
+// mockKerberosProvider implements kerberosProvider. Every context it starts
+// answers each token with authDone, out and err; context supplies the
+// identity and counts releases.
 type mockKerberosProvider struct {
 	context  *mockKerberosServerContext
 	authDone bool
+	out      []byte
 	err      error
+	pkg      string // package reported on completion; "" means Kerberos
 	calls    int
-	cbt      []byte // channel bindings of the most recent call
-	flags    uint32 // flags of the most recent call
+	cbt      []byte // channel bindings of the most recent token
+	flags    uint32 // flags of the most recent context
 }
 
-func (m *mockKerberosProvider) NewServerContext(creds *sspi.Credentials, clientToken, cbt []byte, flags uint32) (kerberosServerContext, bool, []byte, error) {
+func (m *mockKerberosProvider) NewServerContext(creds *sspi.Credentials, flags uint32) kerberosServerContext {
 	m.calls++
-	m.cbt, m.flags = cbt, flags
-	return m.context, m.authDone, nil, m.err
+	m.flags = flags
+	c := m.context
+	if c == nil {
+		c = &mockKerberosServerContext{}
+	}
+	return &mockKerberosStepContext{p: m, c: c}
+}
+
+type mockKerberosStepContext struct {
+	p *mockKerberosProvider
+	c *mockKerberosServerContext
+}
+
+func (s *mockKerberosStepContext) Update(token, cbt []byte) (bool, []byte, error) {
+	s.p.cbt = cbt
+	return s.p.authDone, s.p.out, s.p.err
+}
+func (s *mockKerberosStepContext) GetUsername() (string, error) { return s.c.GetUsername() }
+func (s *mockKerberosStepContext) Release() error               { return s.c.Release() }
+func (s *mockKerberosStepContext) PackageName() (string, error) {
+	if s.p.pkg == "" {
+		return kerberosPackage, nil
+	}
+	return s.p.pkg, nil
+}
+
+// withIdentity records a whole identity - username and domain - in ctx, as
+// authentication or gwim.SetIdentity does.
+func withIdentity(ctx context.Context, username, domain string) context.Context {
+	ctx = context.WithValue(ctx, ContextKeyUsername, username)
+	return context.WithValue(ctx, ContextKeyUserDomain, domain)
+}
+
+// testKerberosAuthn builds the Kerberos middleware around kp with a fresh
+// session cache, accepting only Kerberos.
+func testKerberosAuthn(kp kerberosProvider, h AuthErrorHandlers, o ServerAuthOptions) func(http.Handler) http.Handler {
+	return kerberosAuthn(nil, kp, cache.New(time.Minute, 2*time.Minute), kerberosPackage, h, o)
 }
 
 func TestKerberosAuthn(t *testing.T) {
@@ -73,6 +114,7 @@ func TestKerberosAuthn(t *testing.T) {
 			name: "SkipIfAlreadyAuthenticated",
 			setupContext: func(r *http.Request) *http.Request {
 				ctx := context.WithValue(r.Context(), ContextKeyUsername, "existinguser")
+				ctx = context.WithValue(ctx, ContextKeyUserDomain, "corp")
 				return r.WithContext(ctx)
 			},
 			expectedStatus: http.StatusOK,
@@ -133,7 +175,7 @@ func TestKerberosAuthn(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := kerberosAuthn(nil, tt.mockProvider, DefaultAuthErrorHandlers(), ServerAuthOptions{})
+			handler := testKerberosAuthn(tt.mockProvider, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 			nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				username, _ := r.Context().Value(ContextKeyUsername).(string)
 				if username != tt.expectedUser {
@@ -178,7 +220,7 @@ func TestKerberosAuthn_CustomHandlers(t *testing.T) {
 	opts.ApplyGeneralError()
 
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
-		handler := kerberosAuthn(nil, nil, opts, ServerAuthOptions{})
+		handler := testKerberosAuthn(nil, opts, ServerAuthOptions{})
 		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
 		rr := httptest.NewRecorder()
 
@@ -199,7 +241,7 @@ func TestKerberosAuthn_CustomHandlers(t *testing.T) {
 		}
 		optsWithSpecific.ApplyGeneralError()
 
-		handler := kerberosAuthn(nil, nil, optsWithSpecific, ServerAuthOptions{})
+		handler := testKerberosAuthn(nil, optsWithSpecific, ServerAuthOptions{})
 		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
 		req.Header.Set(authorization, "Negotiate invalid-base64-!!!")
 		rr := httptest.NewRecorder()

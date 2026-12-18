@@ -170,8 +170,9 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// If a non-empty username is already in the context, skip authentication.
-			if username, ok := r.Context().Value(ContextKeyUsername).(string); ok && username != "" {
+			// A restored identity skips authentication only when it carries
+			// its domain too; see hasRestoredIdentity.
+			if hasRestoredIdentity(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -245,6 +246,10 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			authCache.Delete(authID)
 
 			domain, username := SplitPrincipal(username)
+			if domain == "" {
+				opts.GetOnIdentityError()(w, r, fmt.Errorf("authenticated principal %q has no domain", username))
+				return
+			}
 			if !srvOpts.domainAllowed(domain) {
 				opts.GetOnDomainNotAllowed()(w, r, fmt.Errorf("domain %q is not allowed", domain))
 				return

@@ -136,6 +136,7 @@ func TestGroupLookup_MaxConcurrentLookups_Middleware(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = context.WithValue(ctx, ContextKeyUsername, "testuser")
+	ctx = context.WithValue(ctx, ContextKeyUserDomain, "example")
 	cancel()
 	rr := httptest.NewRecorder()
 	g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -56,11 +56,13 @@ func domainCases(own, other, bare string, ownDomain string) []domainCase {
 	return []domainCase{
 		{"NoList_AcceptsOwn", own, nil, http.StatusOK, "alice", ownDomain},
 		{"NoList_AcceptsOther", other, nil, http.StatusOK, "alice", "other"},
-		{"NoList_AcceptsBare", bare, nil, http.StatusOK, "alice", ""},
+		// A principal without a domain is refused whatever the list says: the
+		// LDAP middleware could not tell it from a same-named account elsewhere.
+		{"NoList_RejectsBare", bare, nil, http.StatusInternalServerError, "", ""},
 		{"List_AcceptsOwn", own, []string{"elsewhere", " " + ownDomain + " "}, http.StatusOK, "alice", ownDomain},
 		{"List_IsCaseInsensitive", own, []string{"CoRp"}, http.StatusOK, "alice", "corp"},
 		{"List_RejectsOther", other, []string{"corp"}, http.StatusForbidden, "", ""},
-		{"List_RejectsBare", bare, []string{"corp"}, http.StatusForbidden, "", ""},
+		{"List_RejectsBare", bare, []string{"corp"}, http.StatusInternalServerError, "", ""},
 	}
 }
 
@@ -95,7 +97,7 @@ func TestKerberosAuthn_AllowedDomains(t *testing.T) {
 	for _, tt := range domainCases("Alice@CORP", "alice@OTHER", "alice", "corp") {
 		t.Run(tt.name, func(t *testing.T) {
 			kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: tt.principal}, authDone: true}
-			mw := kerberosAuthn(nil, kp, DefaultAuthErrorHandlers(), ServerAuthOptions{AllowedDomains: tt.allowed})
+			mw := testKerberosAuthn(kp, DefaultAuthErrorHandlers(), ServerAuthOptions{AllowedDomains: tt.allowed})
 			runDomainCase(t, tt, mw, header)
 		})
 	}
@@ -117,7 +119,7 @@ func TestAllowedDomains_CustomHandlers(t *testing.T) {
 	newMW := func(h AuthErrorHandlers) func(http.Handler) http.Handler {
 		h.ApplyGeneralError()
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: "alice@OTHER"}, authDone: true}
-		return kerberosAuthn(nil, kp, h, ServerAuthOptions{AllowedDomains: []string{"corp"}})
+		return testKerberosAuthn(kp, h, ServerAuthOptions{AllowedDomains: []string{"corp"}})
 	}
 	teapot := func(w http.ResponseWriter, r *http.Request, err error) { w.WriteHeader(http.StatusTeapot) }
 	gone := func(w http.ResponseWriter, r *http.Request, err error) { w.WriteHeader(http.StatusGone) }

@@ -33,11 +33,14 @@ func TestGroupLookupMiddleware_RejectUnknownUsers(t *testing.T) {
 				inner(w, r, err)
 			}
 		}
+		// Name the directory's domain so the request's domain is checked
+		// without a discovery search the mock does not answer.
+		info.Domains = []string{"example"}
 		g := NewGroupLookup(info, h)
 		defer g.Close()
 
 		req := httptest.NewRequest("GET", "/", nil)
-		req = req.WithContext(context.WithValue(req.Context(), ContextKeyUsername, "testuser"))
+		req = req.WithContext(withIdentity(req.Context(), "testuser", "example"))
 		rr = httptest.NewRecorder()
 		g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reached = true

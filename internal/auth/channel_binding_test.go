@@ -280,7 +280,7 @@ func TestChannelBinding_FailsClosedWithoutCertificate(t *testing.T) {
 
 	t.Run("Kerberos", func(t *testing.T) {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: "alice@CORP"}, authDone: true}
-		mw := kerberosAuthn(nil, kp, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
+		mw := testKerberosAuthn(kp, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
 		req := httptest.NewRequest("GET", "/", nil)
 		req.Header.Set(authorization, "Negotiate "+token)
 		rr := httptest.NewRecorder()
@@ -324,14 +324,14 @@ func TestChannelBinding_PassedToProviders(t *testing.T) {
 		wantFlags   uint32
 		wantKrbFlag uint32
 	}{
-		{ChannelBindingOff, false, base, 0},
+		{ChannelBindingOff, false, base, sspi.ASC_REQ_CONNECTION},
 		{ChannelBindingWhenSupported, true, base | 0x10000000, base | 0x10000000},
 		{ChannelBindingRequired, true, base, base},
 	}
 	for _, tt := range tests {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: "alice@CORP"}, authDone: true}
 		rr := httptest.NewRecorder()
-		kerberosAuthn(nil, kp, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: tt.mode})(ok).ServeHTTP(rr, newReq("Negotiate"))
+		testKerberosAuthn(kp, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: tt.mode})(ok).ServeHTTP(rr, newReq("Negotiate"))
 		if rr.Code != http.StatusOK {
 			t.Errorf("Kerberos mode %d: status %d", tt.mode, rr.Code)
 		}

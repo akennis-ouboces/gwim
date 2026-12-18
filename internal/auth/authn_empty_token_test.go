@@ -51,7 +51,7 @@ func TestEmptyToken_RejectedBeforeSSPI(t *testing.T) {
 
 	t.Run("Kerberos", func(t *testing.T) {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: "alice@CORP"}, authDone: true}
-		mw := kerberosAuthn(nil, kp, DefaultAuthErrorHandlers(), ServerAuthOptions{})
+		mw := testKerberosAuthn(kp, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 		req := httptest.NewRequest("GET", "/", nil)
 		req.Header.Set(authorization, "Negotiate ") // only reachable by a direct call
 		rr := httptest.NewRecorder()

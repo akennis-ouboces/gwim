@@ -144,7 +144,7 @@ func TestGroupLookupMiddleware_Domains(t *testing.T) {
 	rejecting := testServerInfo()
 	rejecting.RejectUnknownUsers = true
 
-	for _, domain := range []string{"example", "example.com", ""} {
+	for _, domain := range []string{"example", "example.com"} {
 		t.Run("Own_"+domain, func(t *testing.T) {
 			rr, reached, groups := serve(t, rejecting, domain)
 			if !reached || rr.Code != http.StatusOK || len(groups) != 1 {
@@ -152,6 +152,14 @@ func TestGroupLookupMiddleware_Domains(t *testing.T) {
 			}
 		})
 	}
+	// Without a domain the foreign-domain check cannot be made, so the
+	// request is refused before any lookup by bare account name.
+	t.Run("NoDomain_Refused", func(t *testing.T) {
+		rr, reached, _ := serve(t, testServerInfo(), "")
+		if reached || rr.Code != http.StatusUnauthorized {
+			t.Errorf("reached = %v, status = %d; want 401", reached, rr.Code)
+		}
+	})
 	t.Run("Foreign_PassesWithNoGroups", func(t *testing.T) {
 		rr, reached, groups := serve(t, testServerInfo(), "partner")
 		if !reached || rr.Code != http.StatusOK || groups == nil || len(groups) != 0 {

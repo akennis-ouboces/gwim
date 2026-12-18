@@ -58,6 +58,9 @@ func User(r *http.Request) (string, bool) {
 
 // SetUser injects a username into the request context, normalising it first.
 // Use this to resume a session without re-running SSPI authentication.
+// SetUser restores the name only; use SetIdentity to restore the domain too,
+// without which the LDAP middleware cannot reject a same-named account from
+// another domain.
 // An empty username is stored as-is; User(r) will return ("", false) for it
 // since empty strings are treated as "no authenticated user."
 func SetUser(r *http.Request, username string) *http.Request {
@@ -86,6 +89,17 @@ func UserDomain(r *http.Request) (string, bool) {
 func SetUserDomain(r *http.Request, domain string) *http.Request {
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserDomain, strings.ToLower(domain))
 	return r.WithContext(ctx)
+}
+
+// SetIdentity restores a user's whole identity - the username and the domain
+// it authenticated from - in one call. Prefer it to SetUser when resuming a
+// session: the LDAP middleware rejects users of foreign domains before it
+// looks up the bare sAMAccountName, and it can only do so when the domain is
+// present. A session restored with SetUser alone leaves PARTNER\alice
+// indistinguishable from CORP\alice. Store UserDomain(r) in the session next
+// to User(r) and pass both here.
+func SetIdentity(r *http.Request, username, domain string) *http.Request {
+	return SetUserDomain(SetUser(r, username), domain)
 }
 
 // UserGroups returns the authenticated user's group memberships from the
@@ -353,9 +367,14 @@ func WithLDAPServiceAccountSPN(spn string) LDAPOption {
 
 // WithLDAPTimeout sets the per-operation timeout applied to every LDAP call
 // on each connection (searches, health-check probes, etc.).
-// Zero is treated as DefaultLdapTimeout.
+// Zero or a negative value is treated as DefaultLdapTimeout. There is no
+// way to disable the timeout: the concurrency cap (WithLDAPMaxConcurrentLookups)
+// relies on every operation ending, or stuck lookups could hold every slot.
 func WithLDAPTimeout(d time.Duration) LDAPOption {
 	return func(c *ldapConfig) {
+		if d <= 0 {
+			d = DefaultLdapTimeout
+		}
 		c.timeout = d
 	}
 }

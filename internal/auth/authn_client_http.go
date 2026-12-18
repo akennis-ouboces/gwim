@@ -63,8 +63,11 @@ const drainLimit = 64 << 10
 // transport, extracted so the handshake can be exercised without SSPI.
 type clientSecurityContext interface {
 	// Update consumes a token from the server and returns the next token to
-	// send, or nil when the handshake produces nothing further.
-	Update(token []byte) ([]byte, error)
+	// send, or nil when the handshake produces nothing further. done reports
+	// whether the security package considers the context complete
+	// (SEC_E_OK); on the final leg of a mutually authenticated exchange that,
+	// not the absence of an error, is what proves the server's identity.
+	Update(token []byte) (done bool, next []byte, err error)
 	Release() error
 }
 
@@ -106,16 +109,16 @@ func (p *spnegoProvider) NewBoundContext(cbt []byte) (clientSecurityContext, []b
 
 func (p *spnegoProvider) Scheme() string { return negotiate }
 
-// spnegoContext adapts the three-valued SPNEGO Update to the interface. The
-// completion flag is dropped: the server's challenges, not the client's view
-// of the handshake, decide whether another leg is sent.
+// spnegoContext adapts the SPNEGO ClientContext to the interface. Its
+// completion flag is passed through: mid-handshake the server's challenges
+// decide whether another leg is sent, but on the final leg the transport
+// requires completion as proof of mutual authentication.
 type spnegoContext struct {
 	*spnego.ClientContext
 }
 
-func (c *spnegoContext) Update(token []byte) ([]byte, error) {
-	_, next, err := c.ClientContext.Update(token)
-	return next, err
+func (c *spnegoContext) Update(token []byte) (bool, []byte, error) {
+	return c.ClientContext.Update(token)
 }
 
 // --- SPNEGO (Kerberos) with channel binding token (CBT) ---
@@ -181,16 +184,17 @@ func checkNegotiateStep(done bool, n int, first bool) error {
 // returns the next token, which is empty once the exchange has nothing more to
 // send. The bindings go in on every call: Kerberos reads them on the first,
 // NTLM on the one that answers the server's challenge. A step that neither
-// completes the context nor produces a token is an error.
-func (c *spnegoCBTContext) Update(token []byte) ([]byte, error) {
+// completes the context nor produces a token is an error. Whether the step
+// completed the context is reported to the caller.
+func (c *spnegoCBTContext) Update(token []byte) (bool, []byte, error) {
 	done, out, err := c.step(token)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
 	if err := checkNegotiateStep(done, len(out), false); err != nil {
-		return nil, err
+		return false, nil, err
 	}
-	return out, nil
+	return done, out, nil
 }
 
 // step runs one InitializeSecurityContext call and reports whether it
@@ -329,7 +333,7 @@ func newNTLMCBTContext(creds *sspi.Credentials, cbt []byte) (*ntlmCBTContext, []
 // Update processes the server NTLM challenge and produces the AUTHENTICATE
 // token. When a CBT was set on creation, it is supplied as a second
 // SECBUFFER_CHANNEL_BINDINGS input buffer so that IIS EPA validation passes.
-func (c *ntlmCBTContext) Update(challenge []byte) ([]byte, error) {
+func (c *ntlmCBTContext) Update(challenge []byte) (bool, []byte, error) {
 	buf := make([]byte, ntlm.PackageInfo.MaxToken)
 
 	var inBuf [2]sspi.SecBuffer
@@ -354,15 +358,17 @@ func (c *ntlmCBTContext) Update(challenge []byte) ([]byte, error) {
 
 	ret := c.sctxt.Update(nil, outBufs, inBufs)
 	switch ret {
-	case sspi.SEC_E_OK, sspi.SEC_I_CONTINUE_NEEDED:
-		return outBuf[0].Bytes(), nil
+	case sspi.SEC_E_OK:
+		return true, outBuf[0].Bytes(), nil
+	case sspi.SEC_I_CONTINUE_NEEDED:
+		return false, outBuf[0].Bytes(), nil
 	case sspi.SEC_I_COMPLETE_NEEDED, sspi.SEC_I_COMPLETE_AND_CONTINUE:
 		if r := sspi.CompleteAuthToken(c.sctxt.Handle, outBufs); r != sspi.SEC_E_OK {
-			return nil, r
+			return false, nil, r
 		}
-		return outBuf[0].Bytes(), nil
+		return ret == sspi.SEC_I_COMPLETE_NEEDED, outBuf[0].Bytes(), nil
 	default:
-		return nil, fmt.Errorf("NTLM authenticate failed: %w", ret)
+		return false, nil, fmt.Errorf("NTLM authenticate failed: %w", ret)
 	}
 }
 
@@ -671,12 +677,18 @@ func (t *ClientTransport) runHandshake(req *http.Request, provider clientSecurit
 		if resp.StatusCode != http.StatusUnauthorized {
 			// The exchange is over. When SPNEGO includes a mutual
 			// authentication token, feeding it to the context proves the
-			// server holds the SPN's key — a failure there means the response
-			// cannot be trusted and must not reach the caller. A response
-			// that carries no token is accepted as it is, so the server's
-			// identity then rests on TLS certificate validation alone.
+			// server holds the SPN's key - but only if the context then
+			// reports itself complete. An error, or a step that leaves the
+			// context still wanting another round, means the response cannot
+			// be trusted and must not reach the caller. A response that
+			// carries no token is accepted as it is, so the server's identity
+			// then rests on TLS certificate validation alone.
 			if verifyMutual && len(serverToken) > 0 {
-				if _, err := secCtx.Update(serverToken); err != nil {
+				done, _, err := secCtx.Update(serverToken)
+				if err == nil && !done {
+					err = errors.New("the server's final token did not complete the security context")
+				}
+				if err != nil {
 					drainAndClose(resp)
 					return nil, fmt.Errorf("mutual authentication with %q failed: %w", t.target, err)
 				}
@@ -693,7 +705,7 @@ func (t *ClientTransport) runHandshake(req *http.Request, provider clientSecurit
 		// Draining rather than abandoning the body returns the connection to
 		// the pool, which is what lets the next leg reuse it.
 		drainAndClose(resp)
-		next, err := secCtx.Update(serverToken)
+		_, next, err := secCtx.Update(serverToken)
 		if err != nil {
 			closeBody(req)
 			return nil, fmt.Errorf("%s handshake with %q failed: %w", scheme, t.target, err)

@@ -68,7 +68,9 @@ type LdapServerInfo struct {
 	UsersDN           string
 	ServiceAccountSPN string
 	// Timeout is the per-operation timeout applied to every LDAP call on the
-	// connection (searches, health-check probes, etc.). Zero means no timeout.
+	// connection (searches, health-check probes, etc.). Zero means no timeout;
+	// the public WithLDAPTimeout never passes zero, because the concurrency
+	// cap relies on every operation being bounded.
 	Timeout time.Duration
 	// ConnectionTTL is the maximum lifetime of a pooled connection. Zero means no TTL.
 	ConnectionTTL time.Duration

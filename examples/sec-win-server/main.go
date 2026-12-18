@@ -196,10 +196,10 @@ func sessionMiddleware(next http.Handler) http.Handler {
 
 		// Valid session found, set user in context
 		log.Printf("AUTHN/Z: [%s] Found valid session for user '%s'. Skipping SSPI.", r.RemoteAddr, session.Username)
-		r = gwim.SetUser(r, session.Username)
 		// Restore the domain alongside the username so gwim.UserDomain keeps
-		// working on requests that skip SSPI.
-		r = gwim.SetUserDomain(r, session.Domain)
+		// working on requests that skip SSPI, and so the LDAP middleware can
+		// still reject a same-named user from a foreign domain.
+		r = gwim.SetIdentity(r, session.Username, session.Domain)
 		// Mark in the context that authentication came from a valid session.
 		r = r.WithContext(context.WithValue(r.Context(), sessionAuthKey, true))
 

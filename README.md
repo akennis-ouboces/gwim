@@ -245,7 +245,7 @@ router.Use(ldapProvider.Middleware)
 | `WithLDAPAddress(addr string)` | Host and port of the LDAP / domain controller (LDAPS is always used) |
 | `WithLDAPUsersDN(dn string)` | Distinguished Name of the OU containing user accounts |
 | `WithLDAPServiceAccountSPN(spn string)` | SPN of the LDAP service account used for GSSAPI bind |
-| `WithLDAPTimeout(d time.Duration)` | Per-operation timeout; defaults to `DefaultLdapTimeout` (5s) |
+| `WithLDAPTimeout(d time.Duration)` | Per-operation timeout; zero or negative means `DefaultLdapTimeout` (5s). It cannot be disabled: the concurrency cap relies on every lookup ending |
 | `WithLDAPConnectionTTL(d time.Duration)` | Max lifetime of a pooled connection; defaults to `DefaultLdapTTL` (1h) |
 | `WithLDAPUserAttributes(attrs ...string)` | Also read these AD attributes for the user (e.g. `"mail"`, `"displayName"`) on the same search as group resolution — no extra round trip. Exposed via `UserAttributes` / `UserAttribute` / `UserMail` |
 | `WithLDAPMaxConcurrentLookups(n int)` | Maximum directory lookups in progress at once, across `Middleware` and `Groups` (default: `DefaultLdapMaxConcurrentLookups`, 32). Lookups over the limit wait for a free slot until their context ends. `0` removes the cap |
@@ -374,7 +374,8 @@ Build requests that carry a body with `http.NewRequest` and a `*bytes.Reader`, `
 - `User(r *http.Request) (string, bool)` — Returns the authenticated username from the request context.
 - `SetUser(r *http.Request, username string) *http.Request` — Injects a username into the request context. If a username is already present when the SSPI middleware runs, authentication is skipped — use this to restore a session without re-running SSPI.
 - `UserDomain(r *http.Request) (string, bool)` — Returns the domain the user authenticated from, lower-cased: the Kerberos realm (`corp.example.com`) or the NTLM NetBIOS domain (`corp`). `ok` is `false` when none was recorded, e.g. on a session resumed with `SetUser` alone.
-- `SetUserDomain(r *http.Request, domain string) *http.Request` — Injects the user's domain into the request context. Store it in your session next to the username and restore it with `SetUser` so `UserDomain` keeps working on resumed requests.
+- `SetUserDomain(r *http.Request, domain string) *http.Request` — Injects the user's domain into the request context. Store it in your session next to the username and restore it along with `SetUser` (or use `SetIdentity`) so `UserDomain` keeps working on resumed requests.
+- `SetIdentity(r *http.Request, username, domain string) *http.Request` — `SetUser` and `SetUserDomain` in one call; the preferred way to resume a session. Without the domain, the LDAP middleware cannot reject a same-named account from a foreign domain (`PARTNER\alice` looks like `CORP\alice`).
 - `UserGroups(r *http.Request) ([]string, bool)` — Returns the user's group memberships from the request context as LDAP Distinguished Names (DNs), e.g. `CN=AppAdmins,OU=Groups,DC=corp,DC=local`.
 - `SetUserGroups(r *http.Request, groups []string) *http.Request` — Injects group memberships into the request context. If groups are already present when the LDAP middleware runs, the LDAP lookup is skipped — use this to restore cached groups from a session.
 - `UserAttributes(r *http.Request) (map[string][]string, bool)` — Returns the AD attributes requested with `WithLDAPUserAttributes`, keyed by a lower-cased name. `ok` is `true` once the LDAP middleware or `SetUserAttributes` has run, even if the map is empty.
@@ -382,13 +383,12 @@ Build requests that carry a body with `http.NewRequest` and a `*bytes.Reader`, `
 - `UserMail(r *http.Request) (string, bool)` — Shorthand for `UserAttribute(r, "mail")` — the user's real AD email address. Requires `WithLDAPUserAttributes("mail", …)`.
 - `SetUserAttributes(r *http.Request, attrs map[string][]string) *http.Request` — Injects AD attributes into the request context. Like `SetUserGroups`, present values let the LDAP middleware skip its lookup — cache and restore them **together with** the groups so a resumed request never has one without the other.
 
-Use `SetUser`, `SetUserDomain`, `SetUserGroups` and (if used) `SetUserAttributes` together to restore a previously authenticated identity from a session store, avoiding re-authentication and LDAP lookups on every request:
+Use `SetIdentity` (or `SetUser` plus `SetUserDomain`), `SetUserGroups` and (if used) `SetUserAttributes` together to restore a previously authenticated identity from a session store, avoiding re-authentication and LDAP lookups on every request:
 
 ```go
 // In your session middleware, before the SSPI middleware runs:
 if sessionUser, ok := getSession(r); ok {
-    r = gwim.SetUser(r, sessionUser.Username)
-    r = gwim.SetUserDomain(r, sessionUser.Domain)
+    r = gwim.SetIdentity(r, sessionUser.Username, sessionUser.Domain)
     r = gwim.SetUserGroups(r, sessionUser.Groups)
     r = gwim.SetUserAttributes(r, sessionUser.Attributes) // if WithLDAPUserAttributes is set
 }
@@ -447,7 +447,7 @@ handler = http.NewCrossOriginProtection().Handler(handler) // Go 1.25+
 
 ### Whose account is it?
 
-`User` returns the account name without its domain, and Windows will authenticate anyone from a domain the server trusts, as well as local accounts on the server. The LDAP provider refuses to match such a user to a same-named account in your directory, but anything that keys on `User` alone cannot tell them apart. Use `WithAllowedDomains` unless only one domain can ever reach you, and restore `SetUserDomain` along with `SetUser` when resuming sessions. See the warning under [Authentication](#authentication).
+`User` returns the account name without its domain, and Windows will authenticate anyone from a domain the server trusts, as well as local accounts on the server. The LDAP provider refuses to match such a user to a same-named account in your directory, but anything that keys on `User` alone cannot tell them apart. Use `WithAllowedDomains` unless only one domain can ever reach you, and restore the domain with the username (`SetIdentity`) when resuming sessions. See the warning under [Authentication](#authentication).
 
 ### Relayed logins
 

@@ -7,6 +7,7 @@ package auth
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -55,8 +56,7 @@ func (m *mockLdapClient) GSSAPIBind(client ldap.GSSAPIClient, target, password s
 }
 
 func TestCreateChannelBindings(t *testing.T) {
-	certRaw := []byte("test certificate raw bytes")
-	bindings, err := createChannelBindings(certRaw)
+	bindings, err := createChannelBindings(&x509.Certificate{Raw: []byte("test certificate raw bytes")})
 	if err != nil {
 		t.Fatalf("createChannelBindings() unexpected error: %v", err)
 	}
@@ -297,6 +297,7 @@ func TestLdapGroupProvider(t *testing.T) {
 		Address: "ldap.example.com:636",
 		UsersDN: "OU=Users,DC=example,DC=com",
 		Timeout: wantTimeout,
+		Domains: []string{"example"},
 	}
 
 	originalConnector := currentLdapConnector
@@ -339,8 +340,7 @@ func TestLdapGroupProvider(t *testing.T) {
 		handler := mw(nextHandler)
 
 		req := httptest.NewRequest("GET", "/", nil)
-		ctx := context.WithValue(req.Context(), ContextKeyUsername, "testuser")
-		req = req.WithContext(ctx)
+		req = req.WithContext(withIdentity(req.Context(), "testuser", "example"))
 
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)

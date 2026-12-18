@@ -26,18 +26,19 @@ type mockSecurityContext struct {
 }
 
 type mockSecurityStep struct {
+	done  bool
 	token []byte
 	err   error
 }
 
-func (m *mockSecurityContext) Update(token []byte) ([]byte, error) {
+func (m *mockSecurityContext) Update(token []byte) (bool, []byte, error) {
 	m.updates = append(m.updates, token)
 	if m.stepIndex >= len(m.steps) {
-		return nil, fmt.Errorf("unexpected Update call %d", m.stepIndex+1)
+		return false, nil, fmt.Errorf("unexpected Update call %d", m.stepIndex+1)
 	}
 	step := m.steps[m.stepIndex]
 	m.stepIndex++
-	return step.token, step.err
+	return step.done, step.token, step.err
 }
 
 func (m *mockSecurityContext) Release() error {
@@ -217,6 +218,55 @@ func TestClientTransportMutualAuthFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "mutual authentication") {
 		t.Errorf("expected a mutual authentication error, got %v", err)
+	}
+}
+
+// TestClientTransportMutualAuth covers the final leg's server token: the
+// response reaches the caller only when feeding that token completes the
+// context. A step that returns no error but leaves the context incomplete -
+// with or without another token to send - is not proof of the server's
+// identity.
+func TestClientTransportMutualAuth(t *testing.T) {
+	tests := []struct {
+		name    string
+		step    mockSecurityStep
+		wantErr bool
+	}{
+		{"Complete", mockSecurityStep{done: true}, false},
+		{"IncompleteWithToken", mockSecurityStep{token: []byte("more")}, true},
+		{"IncompleteNoToken", mockSecurityStep{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(wwwAuthenticate, schemeHeader(negotiate, "server-token"))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			secCtx := &mockSecurityContext{steps: []mockSecurityStep{tt.step}}
+			provider := &mockSecurityProvider{context: secCtx, token: []byte("initial")}
+			transport := newMockTransport(server.Client().Transport, provider, true)
+
+			req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+			resp, err := transport.RoundTrip(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error when the final token leaves the context incomplete")
+				}
+				if !strings.Contains(err.Error(), "mutual authentication") {
+					t.Errorf("expected a mutual authentication error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("RoundTrip returned error: %v", err)
+			}
+			if len(secCtx.updates) != 1 || string(secCtx.updates[0]) != "server-token" {
+				t.Errorf("expected the server's final token to be fed to the context, got %q", secCtx.updates)
+			}
+		})
 	}
 }
 

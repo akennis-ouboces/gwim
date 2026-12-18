@@ -9,17 +9,22 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/akennis/gwim"
 )
 
 func main() {
 	serverAddr         := flag.String("server-addr",           "localhost:8443", "The address[:port] the server will listen on")
-	certSubject        := flag.String("cert-subject",          "localhost",      "The subject of the certificate to use")
+	certSubject        := flag.String("cert-subject",          "localhost",      "The certificate's full Common Name or one of its DNS names (exact match, case-insensitive; run examples/list-certs to see the names in the store)")
 	certFromCurrentUser := flag.Bool("cert-from-current-user", false,            "Whether to pull the certificate from the CurrentUser store instead of LocalMachine")
 	useNTLM            := flag.Bool("use-ntlm",                false,            "Use NTLM instead of Kerberos (required for non-domain or localhost scenarios)")
 	flag.Parse()
 
+	// This handler only reads. Before adding one that changes state, put
+	// http.NewCrossOriginProtection() in front of the chain: browsers send
+	// Windows credentials automatically, even on requests another site starts.
+	// See "Security Considerations" in the README.
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		username, _ := gwim.User(r)
@@ -39,7 +44,10 @@ func main() {
 	if *certFromCurrentUser {
 		certStore = gwim.CertStoreCurrentUser
 	}
-	certSource, err := gwim.GetWin32Cert(*certSubject, certStore)
+	// The Exact variant only accepts a certificate whose Common Name or DNS
+	// name is exactly --cert-subject; plain GetWin32Cert takes the first
+	// certificate whose subject merely contains it.
+	certSource, err := gwim.GetWin32CertExact(*certSubject, certStore)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -50,7 +58,14 @@ func main() {
 		Handler: sspiProvider.Middleware(mux),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{certSource.Certificate},
+			MinVersion:   tls.VersionTLS13,
 		},
+		// Bound how long a client may take to send its request headers and how
+		// long an idle keep-alive connection is held, so slow or silent clients
+		// cannot tie up connections indefinitely. MaxHeaderBytes is left at its
+		// default: Kerberos tokens for users in many groups are large.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	if *useNTLM {

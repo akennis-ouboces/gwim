@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/alexbrainman/sspi/kerberos"
 	"github.com/go-ldap/ldap/v3"
 )
 
@@ -67,7 +68,9 @@ type LdapServerInfo struct {
 	UsersDN           string
 	ServiceAccountSPN string
 	// Timeout is the per-operation timeout applied to every LDAP call on the
-	// connection (searches, health-check probes, etc.). Zero means no timeout.
+	// connection (searches, health-check probes, etc.). Zero means no timeout;
+	// the public WithLDAPTimeout never passes zero, because the concurrency
+	// cap relies on every operation being bounded.
 	Timeout time.Duration
 	// ConnectionTTL is the maximum lifetime of a pooled connection. Zero means no TTL.
 	ConnectionTTL time.Duration
@@ -79,6 +82,25 @@ type LdapServerInfo struct {
 	// a lower-cased attribute name. distinguishedName is always read and need
 	// not be listed here.
 	UserAttributes []string
+	// RejectUnknownUsers makes the middleware refuse a user the directory does
+	// not know, has disabled, or finds ambiguous, instead of passing the
+	// request on with an empty group set. It does not affect Groups, which
+	// always reports such a user as ErrUserNotFound.
+	RejectUnknownUsers bool
+	// MaxConcurrentLookups caps how many lookups may be in progress at once,
+	// and with it how many connections can be open to the directory. Further
+	// lookups wait for a free slot until their context ends. Zero or less
+	// means no cap.
+	MaxConcurrentLookups int
+	// Domains names the domain whose accounts this directory holds, by every
+	// name a client may report for it - the DNS name a Kerberos realm uses and
+	// the NetBIOS name NTLM uses - compared case-insensitively. A user who
+	// authenticated from any other domain is treated as unknown to the
+	// directory rather than matched by bare name to a same-named account here.
+	// Empty means discover them: the DNS name from the DC= components of
+	// UsersDN, the NetBIOS name from the domain's crossRef object in the
+	// configuration partition, read once on first use.
+	Domains []string
 }
 
 // userDirectory is the directory data resolved for one authenticated user: the
@@ -158,24 +180,14 @@ func connect(l LdapServerInfo) (ldapClient, error) {
 		conn.SetTimeout(l.Timeout)
 	}
 
-	cred, err := kerberos.AcquireCurrentUserCredentials()
+	// The connection is always TLS here, so the state is always present; the
+	// client refuses a state with no server certificate to bind to.
+	state, _ := conn.TLSConnectionState()
+	client, err := NewGSSAPIClient(state)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("failed to acquire current user credentials: %v", err)
+		return nil, err
 	}
-	defer cred.Release()
-
-	var cbt []byte
-	state, ok := conn.TLSConnectionState()
-	if ok && len(state.PeerCertificates) > 0 {
-		cbt, err = createChannelBindings(state.PeerCertificates[0].Raw)
-		if err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("failed to create channel bindings: %w", err)
-		}
-	}
-
-	client := &sspiGssapiClient{cred: cred, channelBindings: cbt}
 	err = conn.GSSAPIBind(client, l.ServiceAccountSPN, "")
 	if err != nil {
 		_ = conn.Close()
@@ -184,9 +196,24 @@ func connect(l LdapServerInfo) (ldapClient, error) {
 	return &ldapWrapper{conn}, nil
 }
 
-func createChannelBindings(certRaw []byte) ([]byte, error) {
-	h := sha256.Sum256(certRaw)
-	appData := append([]byte("tls-server-end-point:"), h[:]...)
+// createChannelBindings builds the GSS channel bindings structure carrying the
+// "tls-server-end-point" binding for cert (RFC 5929 section 4.1): a hash of
+// the certificate using the hash of its own signature algorithm, except that
+// MD5 and SHA-1 are replaced by SHA-256.
+func createChannelBindings(cert *x509.Certificate) ([]byte, error) {
+	var digest []byte
+	switch cert.SignatureAlgorithm {
+	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
+		h := sha512.Sum384(cert.Raw)
+		digest = h[:]
+	case x509.SHA512WithRSA, x509.ECDSAWithSHA512, x509.SHA512WithRSAPSS:
+		h := sha512.Sum512(cert.Raw)
+		digest = h[:]
+	default:
+		h := sha256.Sum256(cert.Raw)
+		digest = h[:]
+	}
+	appData := append([]byte("tls-server-end-point:"), digest...)
 
 	hdr := gssChannelBindings{
 		ApplicationDataLen:    uint32(len(appData)),
@@ -276,18 +303,8 @@ func getUserDirectory(ctx context.Context, ldapServiceConn ldapClient, info Ldap
 	// The UserDN might be scoped to an OU (e.g., OU=users,DC=example,DC=com).
 	// To find all groups, we should search from the directory root (e.g., DC=example,DC=com).
 	// We can derive this root by extracting the DC components from the provided UsersDN.
-	var rootDN string
-	parts := strings.Split(strings.ToLower(ldapUsersDN), ",")
-	var dcParts []string
-	for _, part := range parts {
-		trimmedPart := strings.TrimSpace(part)
-		if strings.HasPrefix(trimmedPart, "dc=") {
-			dcParts = append(dcParts, trimmedPart)
-		}
-	}
-	if len(dcParts) > 0 {
-		rootDN = strings.Join(dcParts, ",")
-	} else {
+	rootDN := domainRootDN(ldapUsersDN)
+	if rootDN == "" {
 		// As a fallback, use the original UsersDN if no DC components were found.
 		rootDN = ldapUsersDN
 	}
@@ -342,6 +359,89 @@ func getUserDirectory(ctx context.Context, ldapServiceConn ldapClient, info Ldap
 	return userDirectory{groups: groups, attributes: attributes}, nil
 }
 
+// domainRootDN returns the DC= components of dn, lower-cased - the naming
+// context of the domain an entry belongs to, such as dc=example,dc=com - or ""
+// when dn has none.
+func domainRootDN(dn string) string {
+	var dcParts []string
+	for _, part := range strings.Split(strings.ToLower(dn), ",") {
+		if part = strings.TrimSpace(part); strings.HasPrefix(part, "dc=") {
+			dcParts = append(dcParts, part)
+		}
+	}
+	return strings.Join(dcParts, ",")
+}
+
+// dnsNameOfRootDN turns a domain naming context such as dc=example,dc=com into
+// its DNS name, example.com.
+func dnsNameOfRootDN(rootDN string) string {
+	labels := strings.Split(rootDN, ",")
+	for i, l := range labels {
+		labels[i] = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "dc="))
+	}
+	return strings.Join(labels, ".")
+}
+
+// domainSet lower-cases and trims names into a set, dropping blanks. It
+// returns nil when no name is left.
+func domainSet(names []string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n = strings.ToLower(strings.TrimSpace(n)); n != "" {
+			set[n] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+// discoverDomains asks the directory for the names of the domain that holds
+// usersDN: its DNS name, and the NetBIOS name recorded on the domain's crossRef
+// object under CN=Partitions in the configuration partition.
+func discoverDomains(conn ldapClient, usersDN string) (map[string]bool, error) {
+	rootDN := domainRootDN(usersDN)
+	if rootDN == "" {
+		return nil, fmt.Errorf("cannot tell which domain users DN %q belongs to; name it with LdapServerInfo.Domains", usersDN)
+	}
+	rootDSE, err := conn.Search(ldap.NewSearchRequest(
+		"", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 0, 0, false,
+		"(objectClass=*)", []string{"configurationNamingContext"}, nil,
+	))
+	if err != nil {
+		return nil, fmt.Errorf("reading RootDSE to find the domain's NetBIOS name: %w", err)
+	}
+	var configNC string
+	if len(rootDSE.Entries) == 1 {
+		configNC = rootDSE.Entries[0].GetAttributeValue("configurationNamingContext")
+	}
+	if configNC == "" {
+		return nil, errors.New("RootDSE has no configurationNamingContext; name the domain with LdapServerInfo.Domains")
+	}
+	partitions, err := conn.Search(ldap.NewSearchRequest(
+		"CN=Partitions,"+configNC, ldap.ScopeSingleLevel, ldap.NeverDerefAliases, 0, 0, false,
+		fmt.Sprintf("(&(objectClass=crossRef)(nCName=%s))", ldap.EscapeFilter(rootDN)),
+		[]string{"nETBIOSName", "dnsRoot"}, nil,
+	))
+	if err != nil {
+		return nil, fmt.Errorf("reading the crossRef of %q: %w", rootDN, err)
+	}
+	names := []string{dnsNameOfRootDN(rootDN)}
+	netbios := false
+	for _, e := range partitions.Entries {
+		if n := e.GetAttributeValue("nETBIOSName"); n != "" {
+			names = append(names, n)
+			netbios = true
+		}
+		names = append(names, e.GetAttributeValues("dnsRoot")...)
+	}
+	if !netbios {
+		return nil, fmt.Errorf("no NetBIOS name found for %q; name the domain with LdapServerInfo.Domains", rootDN)
+	}
+	return domainSet(names), nil
+}
+
 // ldapConnector defines a function type for creating an LDAP connection.
 type ldapConnector func(l LdapServerInfo) (ldapClient, error)
 
@@ -386,19 +486,33 @@ type GroupLookup struct {
 	opts AuthErrorHandlers
 	pool ldapPool
 
+	// sem holds one token per lookup in progress, capping them at
+	// info.MaxConcurrentLookups. nil means no cap.
+	sem chan struct{}
+
 	// mu guards closed and serializes it against put, so a connection
 	// returned by a lookup that is still in flight when Close runs can never
 	// be pushed into the pool after Close has finished draining it — which
 	// would otherwise leak that connection for good.
 	mu     sync.Mutex
 	closed bool
+
+	// domains holds the lower-cased names of the domain the directory serves:
+	// info.Domains, or what discoverDomains found. nil until known. domMu
+	// guards it and makes concurrent first lookups discover it only once.
+	domMu   sync.Mutex
+	domains map[string]bool
 }
 
 // NewGroupLookup returns a GroupLookup for the given directory. Connections are
 // dialed lazily; nothing contacts the directory until the first lookup.
 func NewGroupLookup(info LdapServerInfo, opts AuthErrorHandlers) *GroupLookup {
 	opts.ApplyGeneralError()
-	return &GroupLookup{info: info, opts: opts, pool: make(ldapPool, ldapPoolSize)}
+	g := &GroupLookup{info: info, opts: opts, pool: make(ldapPool, ldapPoolSize), domains: domainSet(info.Domains)}
+	if info.MaxConcurrentLookups > 0 {
+		g.sem = make(chan struct{}, info.MaxConcurrentLookups)
+	}
+	return g
 }
 
 // Close drains the connection pool, closing every idle connection, and marks
@@ -444,8 +558,36 @@ func (g *GroupLookup) put(conn ldapClient, createdAt time.Time) {
 // background lookup to keep piling connections and searches onto the
 // directory.
 //
-// Every error wraps ErrLDAPConnection or ErrLDAPLookup.
-func (g *GroupLookup) directory(ctx context.Context, username string) (userDirectory, error) {
+// When MaxConcurrentLookups is set, the lookup first waits for a free slot.
+// Without that, every lookup that finds the pool empty dials its own
+// connection and binds, so a burst of requests becomes an equal burst of TLS
+// handshakes and Kerberos binds against the directory. A caller whose ctx ends
+// while it waits gets ctx.Err() and never touches the directory.
+//
+// domain is the domain the user authenticated from, lower-cased, or "" when it
+// is not known. A user from a domain other than the directory's is reported as
+// ErrUserNotFound without searching for the name: the same-named account here
+// is somebody else.
+//
+// Every error wraps ErrLDAPConnection or ErrLDAPLookup, or is ctx.Err().
+func (g *GroupLookup) directory(ctx context.Context, domain, username string) (userDirectory, error) {
+	if domain != "" {
+		g.domMu.Lock()
+		known := g.domains
+		g.domMu.Unlock()
+		if known != nil && !known[domain] {
+			return userDirectory{}, foreignDomainError(domain, username)
+		}
+	}
+	if g.sem != nil {
+		select {
+		case g.sem <- struct{}{}:
+		case <-ctx.Done():
+			return userDirectory{}, ctx.Err()
+		}
+		defer func() { <-g.sem }()
+	}
+
 	var conn ldapClient
 	var createdAt time.Time
 	fromPool := false
@@ -478,7 +620,20 @@ func (g *GroupLookup) directory(ctx context.Context, username string) (userDirec
 		createdAt = time.Now()
 	}
 
-	dir, err := getUserDirectory(ctx, conn, g.info, username)
+	lookup := func(conn ldapClient) (userDirectory, error) {
+		if domain != "" {
+			known, err := g.knownDomains(conn)
+			if err != nil {
+				return userDirectory{}, err
+			}
+			if !known[domain] {
+				return userDirectory{}, foreignDomainError(domain, username)
+			}
+		}
+		return getUserDirectory(ctx, conn, g.info, username)
+	}
+
+	dir, err := lookup(conn)
 	if err != nil && fromPool && !errors.Is(err, ErrUserNotFound) {
 		// The pooled connection may be stale — close it and retry once with a
 		// freshly dialed connection.
@@ -496,7 +651,7 @@ func (g *GroupLookup) directory(ctx context.Context, username string) (userDirec
 		}
 		createdAt = time.Now()
 
-		dir, err = getUserDirectory(ctx, conn, g.info, username)
+		dir, err = lookup(conn)
 	}
 
 	switch {
@@ -513,13 +668,37 @@ func (g *GroupLookup) directory(ctx context.Context, username string) (userDirec
 	}
 }
 
+// knownDomains returns the names of the directory's domain, discovering them
+// over conn the first time. A failed discovery is not remembered, so the next
+// lookup tries again.
+func (g *GroupLookup) knownDomains(conn ldapClient) (map[string]bool, error) {
+	g.domMu.Lock()
+	defer g.domMu.Unlock()
+	if g.domains != nil {
+		return g.domains, nil
+	}
+	domains, err := discoverDomains(conn, g.info.UsersDN)
+	if err != nil {
+		return nil, err
+	}
+	g.domains = domains
+	return domains, nil
+}
+
+// foreignDomainError reports a user from a domain the directory does not serve.
+func foreignDomainError(domain, username string) error {
+	return fmt.Errorf("%w: %q is from domain %q, which this directory does not serve", ErrUserNotFound, username, domain)
+}
+
 // Groups returns username's Active Directory group memberships as distinguished
 // names, using the same pooled connections and service-account bind as
 // Middleware. username is normalized the same way the authentication
 // middleware normalizes it (stripping a DOMAIN\ prefix or @REALM suffix and
 // lowercasing), so a token-derived username works the same here as it does
-// through Middleware. Errors wrap ErrLDAPConnection, ErrLDAPLookup, or
-// ErrUserNotFound.
+// through Middleware. A domain-qualified username is checked against the
+// directory's domain the same way Middleware checks the authenticated domain:
+// one from another domain is ErrUserNotFound. Errors wrap ErrLDAPConnection,
+// ErrLDAPLookup, or ErrUserNotFound.
 //
 // ctx is honored as a deadline on the caller's wait, not as a cancellation of
 // the search itself: the go-ldap client sets its timeout per connection, so an
@@ -532,7 +711,7 @@ func (g *GroupLookup) directory(ctx context.Context, username string) (userDirec
 // group searches — so a burst of abandoned calls does not pile unbounded
 // connections onto the directory.
 func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, error) {
-	username = NormalizeUsername(username)
+	domain, username := SplitPrincipal(username)
 	if username == "" {
 		return nil, fmt.Errorf("%w: empty username", ErrUserNotFound)
 	}
@@ -547,7 +726,7 @@ func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, er
 	// Buffered so an abandoned lookup never blocks its goroutine forever.
 	done := make(chan lookup, 1)
 	go func() {
-		dir, err := g.directory(ctx, username)
+		dir, err := g.directory(ctx, domain, username)
 		done <- lookup{dir, err}
 	}()
 
@@ -563,7 +742,10 @@ func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, er
 // authenticated caller's group memberships into the request context under
 // ContextKeyUserGroups - and, when LdapServerInfo.UserAttributes is set, their
 // requested directory attributes under ContextKeyUserAttributes. It must run
-// after authentication has placed the username under ContextKeyUsername.
+// after authentication has placed the username under ContextKeyUsername and
+// the user's domain under ContextKeyUserDomain. A request without a domain is
+// refused as unauthorized; a user from a domain the directory does not serve
+// is handled as unknown to it.
 func (g *GroupLookup) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// If the enriched values are already in the context, do nothing. When
@@ -583,13 +765,30 @@ func (g *GroupLookup) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		dir, err := g.directory(r.Context(), username)
+		// The domain authentication recorded keeps a user of another domain
+		// from being matched to a same-named account here. Without it that
+		// check cannot be made, so the request is refused rather than looked
+		// up by bare account name: fail closed. A resumed session must
+		// restore the domain with the username (gwim.SetIdentity).
+		domain, _ := r.Context().Value(ContextKeyUserDomain).(string)
+		if domain == "" {
+			g.opts.GetOnUnauthorized()(w, r, fmt.Errorf("user %q has no recorded domain; restore sessions with SetIdentity", username))
+			return
+		}
+		dir, err := g.directory(r.Context(), strings.ToLower(domain), username)
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrUserNotFound):
-			// An account the directory does not know has no memberships. Let it
-			// through with an empty set so authorization downstream denies it;
-			// a deleted or disabled account is not a server error.
+			// A deleted or disabled account is not a server error. When asked
+			// to, refuse it outright - for applications that treat every
+			// authenticated user as authorized.
+			if g.info.RejectUnknownUsers {
+				g.opts.GetOnUserNotFound()(w, r, err)
+				return
+			}
+			// Otherwise an account the directory does not know has no
+			// memberships: let it through with an empty set so authorization
+			// downstream denies it.
 			dir = userDirectory{groups: []string{}, attributes: map[string][]string{}}
 		case errors.Is(err, ErrLDAPConnection):
 			g.opts.GetOnLdapConnectionError()(w, r, err)

@@ -43,6 +43,11 @@ type AuthErrorHandlers = iauth.AuthErrorHandlers
 
 // User returns the authenticated username from the request context.
 // The second return value is false if no user has been set.
+//
+// The name carries no domain: CORP\alice, PARTNER\alice and a local account
+// WEBSRV01\alice all yield "alice". Unless WithAllowedDomains limits who can
+// authenticate, check UserDomain too before treating the name as one of your
+// own accounts.
 func User(r *http.Request) (string, bool) {
 	username, ok := r.Context().Value(iauth.ContextKeyUsername).(string)
 	if !ok || username == "" {
@@ -52,13 +57,52 @@ func User(r *http.Request) (string, bool) {
 }
 
 // SetUser injects a username into the request context, normalising it first.
-// Use this to resume a session without re-running SSPI authentication.
+// It restores the name only, which is not a whole identity: the SSPI
+// middleware authenticates a request that has a username but no domain again,
+// and the LDAP middleware refuses one. To resume a session without re-running
+// SSPI, use SetIdentity.
 // An empty username is stored as-is; User(r) will return ("", false) for it
 // since empty strings are treated as "no authenticated user."
 func SetUser(r *http.Request, username string) *http.Request {
 	username = iauth.NormalizeUsername(username)
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUsername, username)
 	return r.WithContext(ctx)
+}
+
+// UserDomain returns the domain or realm the authenticated user belongs to,
+// lower-cased: the Kerberos realm ("corp.example.com") or the NTLM NetBIOS
+// domain ("corp"). The second return value is false if none was recorded -
+// for instance when a session was resumed with SetUser alone.
+func UserDomain(r *http.Request) (string, bool) {
+	domain, ok := r.Context().Value(iauth.ContextKeyUserDomain).(string)
+	if !ok || domain == "" {
+		return "", false
+	}
+	return domain, true
+}
+
+// SetUserDomain injects the user's domain into the request context,
+// lower-casing it. Use it together with SetUser when resuming a session so
+// that UserDomain keeps working on resumed requests, and so that the LDAP
+// middleware can still tell a user of your domain from a same-named user of
+// another one.
+func SetUserDomain(r *http.Request, domain string) *http.Request {
+	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserDomain, strings.ToLower(domain))
+	return r.WithContext(ctx)
+}
+
+// SetIdentity restores a user's whole identity - the username and the domain
+// it authenticated from - in one call. Use it to resume a session without
+// re-running SSPI: store UserDomain(r) in the session next to User(r) and pass
+// both here.
+//
+// Both are required. A username without its domain cannot be told apart from
+// a same-named account of another domain (PARTNER\alice from CORP\alice), so
+// the request fails closed: the SSPI middleware authenticates it again, and
+// the LDAP middleware, which checks the domain before looking up the bare
+// sAMAccountName, refuses it. An empty domain therefore restores nothing.
+func SetIdentity(r *http.Request, username, domain string) *http.Request {
+	return SetUserDomain(SetUser(r, username), domain)
 }
 
 // UserGroups returns the authenticated user's group memberships from the
@@ -130,8 +174,10 @@ func SetUserAttributes(r *http.Request, attrs map[string][]string) *http.Request
 // --- SSPI Provider ---
 
 type sspiConfig struct {
-	useNTLM     bool
-	errHandlers AuthErrorHandlers
+	useNTLM        bool
+	errHandlers    AuthErrorHandlers
+	allowedDomains []string
+	channelBinding ChannelBindingMode
 }
 
 // SSPIOption configures an SSPIProvider.
@@ -150,6 +196,63 @@ func WithNTLM() SSPIOption {
 func WithSSPIErrorHandlers(h AuthErrorHandlers) SSPIOption {
 	return func(c *sspiConfig) {
 		c.errHandlers = h
+	}
+}
+
+// WithAllowedDomains restricts authentication to clients that belong to one of
+// the listed domains, compared case-insensitively. A client from any other
+// domain is refused with 403 Forbidden (override with
+// AuthErrorHandlers.OnDomainNotAllowed).
+//
+// Kerberos reports the client's realm as a DNS name ("CORP.EXAMPLE.COM") and
+// NTLM reports the NetBIOS domain name ("CORP"), so list both forms.
+//
+// Without this option a user from any domain the server trusts - another domain
+// of the forest, an externally trusted domain, or a local account on the server
+// itself - is accepted, and User alone cannot tell them apart from a same-named
+// user of your own domain. Set it wherever more than one such source of
+// accounts exists.
+func WithAllowedDomains(domains ...string) SSPIOption {
+	return func(c *sspiConfig) {
+		c.allowedDomains = append(c.allowedDomains, domains...)
+	}
+}
+
+// ChannelBindingMode selects how SSPIProvider binds an authentication to the
+// TLS channel it arrived on. See WithChannelBinding.
+type ChannelBindingMode = iauth.ChannelBindingMode
+
+const (
+	// ChannelBindingOff performs no channel binding. This is the default.
+	ChannelBindingOff = iauth.ChannelBindingOff
+	// ChannelBindingWhenSupported rejects a client whose binding is wrong, and
+	// a client that supports channel binding but sent none, while still
+	// accepting clients that predate channel binding altogether.
+	ChannelBindingWhenSupported = iauth.ChannelBindingWhenSupported
+	// ChannelBindingRequired rejects every client that does not present the
+	// correct binding.
+	ChannelBindingRequired = iauth.ChannelBindingRequired
+)
+
+// WithChannelBinding binds each authentication to the TLS connection it
+// arrived on (Extended Protection for Authentication). A client proves, inside
+// its Kerberos or NTLM token, which server certificate it was talking to; an
+// authentication captured on some other connection and relayed to this server
+// carries the wrong proof and is refused.
+//
+// It needs ConfigureChannelBinding applied to the http.Server, and TLS that
+// terminates in this process - behind a TLS-terminating proxy the client is
+// bound to the proxy's certificate, not this server's. With binding on, a
+// request for which the certificate is not known is refused, never
+// authenticated unbound.
+//
+// Browsers on Windows send the binding, and so does this package's own
+// NewNegotiateTransport on its default base transport. A client that
+// authenticates through SSPI without supplying one is refused in both
+// ChannelBindingWhenSupported and ChannelBindingRequired.
+func WithChannelBinding(mode ChannelBindingMode) SSPIOption {
+	return func(c *sspiConfig) {
+		c.channelBinding = mode
 	}
 }
 
@@ -178,10 +281,11 @@ func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 	}
 
 	var mw func(http.Handler) http.Handler
+	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding}
 	if cfg.useNTLM {
-		mw = iauth.NtlmAuthn(serverCreds, cfg.errHandlers)
+		mw = iauth.NtlmAuthn(serverCreds, cfg.errHandlers, srvOpts)
 	} else {
-		mw = iauth.KerberosAuthn(serverCreds, cfg.errHandlers)
+		mw = iauth.KerberosAuthn(serverCreds, cfg.errHandlers, srvOpts)
 	}
 
 	return &SSPIProvider{creds: serverCreds, useNTLM: cfg.useNTLM, middleware: mw}, nil
@@ -208,13 +312,16 @@ func (p *SSPIProvider) Middleware(next http.Handler) http.Handler {
 // --- LDAP Provider ---
 
 type ldapConfig struct {
-	address     string
-	usersDN     string
-	spn         string
-	timeout     time.Duration
-	ttl         time.Duration
-	userAttrs   []string
-	errHandlers AuthErrorHandlers
+	address       string
+	usersDN       string
+	spn           string
+	timeout       time.Duration
+	ttl           time.Duration
+	userAttrs     []string
+	rejectUnknown bool
+	maxLookups    int
+	domains       []string
+	errHandlers   AuthErrorHandlers
 }
 
 // Sentinel errors returned by LDAPProvider.Groups. Compare with errors.Is
@@ -263,9 +370,14 @@ func WithLDAPServiceAccountSPN(spn string) LDAPOption {
 
 // WithLDAPTimeout sets the per-operation timeout applied to every LDAP call
 // on each connection (searches, health-check probes, etc.).
-// Zero is treated as DefaultLdapTimeout.
+// Zero or a negative value is treated as DefaultLdapTimeout. There is no
+// way to disable the timeout: the concurrency cap (WithLDAPMaxConcurrentLookups)
+// relies on every operation ending, or stuck lookups could hold every slot.
 func WithLDAPTimeout(d time.Duration) LDAPOption {
 	return func(c *ldapConfig) {
+		if d <= 0 {
+			d = DefaultLdapTimeout
+		}
 		c.timeout = d
 	}
 }
@@ -300,6 +412,69 @@ func WithLDAPUserAttributes(attrs ...string) LDAPOption {
 	}
 }
 
+// WithLDAPRejectUnknownUsers makes the LDAP middleware refuse a user that the
+// directory does not know under the users DN, has disabled, or finds ambiguous
+// - 403 Forbidden by default, via AuthErrorHandlers.OnUserNotFound - instead of
+// passing the request on with no groups.
+//
+// Authentication alone does not show that an account is still in good
+// standing: a Kerberos ticket issued before an account was disabled keeps
+// working until it expires. Use this option when the application treats every
+// authenticated user as authorized rather than checking group membership.
+//
+// It only takes effect on requests where the middleware actually queries the
+// directory. A request whose groups were restored with SetUserGroups skips the
+// lookup, so a cached session is re-checked only when its cached groups expire.
+// It does not change Groups, which always returns ErrUserNotFound for such a
+// user.
+func WithLDAPRejectUnknownUsers() LDAPOption {
+	return func(c *ldapConfig) {
+		c.rejectUnknown = true
+	}
+}
+
+// WithLDAPMaxConcurrentLookups sets how many directory lookups - through
+// Middleware and Groups together - may be in progress at once, which also
+// bounds how many connections the provider opens to the directory. The default
+// is DefaultLdapMaxConcurrentLookups. Zero or a negative value removes the cap.
+//
+// A lookup over the limit waits for a free slot. It gives up when its context
+// ends: for Middleware that is when the client goes away, for Groups when the
+// caller's ctx is done. Each lookup in progress is itself bounded by
+// WithLDAPTimeout per operation, so the queue keeps moving even against a
+// hung directory.
+//
+// The cap is a backstop against bursts, not a substitute for caching: without
+// caching, every request costs at least two directory searches. Cache groups
+// per session and restore them with SetUserGroups.
+func WithLDAPMaxConcurrentLookups(n int) LDAPOption {
+	return func(c *ldapConfig) {
+		c.maxLookups = n
+	}
+}
+
+// WithLDAPDomains names the domain whose accounts the directory holds, by both
+// of the names clients report for it: the DNS name a Kerberos realm uses
+// ("corp.example.com") and the NetBIOS name NTLM uses ("CORP"). Compared
+// case-insensitively.
+//
+// The LDAP middleware looks users up by account name alone, so it checks the
+// domain the user authenticated from first: a user of any other domain - a
+// trusted domain, or a local account on the server - is treated as unknown to
+// the directory (no groups, or refused under WithLDAPRejectUnknownUsers)
+// instead of being given the groups of a same-named account of yours. Groups
+// applies the same check to a domain-qualified username.
+//
+// Without this option the names are discovered from the directory on first
+// use: the DNS name from the DC= components of the users DN, and the NetBIOS
+// name from the domain's crossRef object. Set it when that discovery cannot
+// work, or to skip it.
+func WithLDAPDomains(domains ...string) LDAPOption {
+	return func(c *ldapConfig) {
+		c.domains = append(c.domains, domains...)
+	}
+}
+
 // LDAPProvider enriches an authenticated request's context with the user's
 // Active Directory group memberships, and with any attributes named by
 // WithLDAPUserAttributes. Create one with NewLDAPProvider, then register its
@@ -320,8 +495,9 @@ func (p *LDAPProvider) Close() error {
 // LDAP connections are established lazily per request after initial validation.
 func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 	cfg := &ldapConfig{
-		timeout: DefaultLdapTimeout,
-		ttl:     DefaultLdapTTL,
+		timeout:    DefaultLdapTimeout,
+		ttl:        DefaultLdapTTL,
+		maxLookups: DefaultLdapMaxConcurrentLookups,
 	}
 	for _, o := range opts {
 		o(cfg)
@@ -338,12 +514,15 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 	}
 
 	ldapServerInfo := iauth.LdapServerInfo{
-		Address:           cfg.address,
-		UsersDN:           cfg.usersDN,
-		ServiceAccountSPN: cfg.spn,
-		Timeout:           cfg.timeout,
-		ConnectionTTL:     cfg.ttl,
-		UserAttributes:    cfg.userAttrs,
+		Address:              cfg.address,
+		UsersDN:              cfg.usersDN,
+		ServiceAccountSPN:    cfg.spn,
+		Timeout:              cfg.timeout,
+		ConnectionTTL:        cfg.ttl,
+		UserAttributes:       cfg.userAttrs,
+		RejectUnknownUsers:   cfg.rejectUnknown,
+		MaxConcurrentLookups: cfg.maxLookups,
+		Domains:              cfg.domains,
 	}
 
 	if err := iauth.ValidateLDAP(ldapServerInfo); err != nil {
@@ -369,7 +548,9 @@ func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
 // a username recovered from a token, for example. username is normalized the
 // same way the authentication middleware normalizes it (stripping a DOMAIN\
 // prefix or @REALM suffix and lowercasing), so a token-derived username works
-// the same here as it does through Middleware.
+// the same here as it does through Middleware. As in Middleware, a username
+// qualified with a domain other than the directory's (see WithLDAPDomains)
+// yields ErrUserNotFound; pass the qualified name whenever you have it.
 //
 // A failure wraps one of ErrLDAPConnection, ErrLDAPLookup, or ErrUserNotFound;
 // classify with errors.Is. The distinction matters: the first two mean the
@@ -390,11 +571,45 @@ func (p *LDAPProvider) Groups(ctx context.Context, username string) ([]string, e
 	return p.lookup.Groups(ctx, username)
 }
 
+// GSSAPIClient is the client side of a SASL GSSAPI (Kerberos) bind made as the
+// account this process runs as - the bind LDAPProvider performs on its own
+// connections. Hand one to a protocol library to authenticate a connection you
+// opened yourself; no password is involved. Its method set matches the
+// GSSAPIClient interface of github.com/go-ldap/ldap/v3:
+//
+//	conn, err := ldap.DialURL("ldaps://dc01.corp.local:636")
+//	...
+//	state, _ := conn.TLSConnectionState()
+//	client, err := gwim.NewGSSAPIClient(state)
+//	...
+//	err = conn.GSSAPIBind(client, "ldap/dc01.corp.local", "")
+//
+// A client serves one bind at a time and is not safe for concurrent use. The
+// protocol library releases its resources when the bind ends, by calling
+// DeleteSecContext; call that yourself only for a client you never bind with
+// after InitSecContext has run.
+type GSSAPIClient = iauth.GSSAPIClient
+
+// NewGSSAPIClient returns a GSSAPIClient whose bind is tied to the TLS
+// connection described by state: the tokens carry that connection's server
+// certificate as a channel binding, so a server that enforces channel binding
+// accepts them and they are useless on any other connection. Pass the state
+// of the very connection the bind will be sent on.
+//
+// The client negotiates no SASL security layer and leaves protecting the
+// session to TLS, so a state with no server certificate - a connection that
+// is not TLS - is refused.
+func NewGSSAPIClient(state tls.ConnectionState) (*GSSAPIClient, error) {
+	return iauth.NewGSSAPIClient(state)
+}
+
 // --- Outbound authentication transports ---
 
 type clientTransportConfig struct {
 	base         http.RoundTripper
 	ntlmFallback bool
+	allowedHosts []string
+	allowHTTP    bool
 }
 
 // ClientTransportOption configures an outbound authentication transport.
@@ -425,6 +640,29 @@ func WithNTLMFallback() ClientTransportOption {
 	}
 }
 
+// WithClientAllowedHosts names the hosts (without port) the transport may send
+// credentials to, replacing the default of the host named in the SPN. Use it
+// when the URL's host differs from the SPN's - an alias, a CNAME or an IP
+// address - or when the SPN has no host component at all.
+//
+// A request to any other host, such as the target of a redirect, is still
+// sent, but without credentials.
+func WithClientAllowedHosts(hosts ...string) ClientTransportOption {
+	return func(c *clientTransportConfig) {
+		c.allowedHosts = append(c.allowedHosts, hosts...)
+	}
+}
+
+// WithClientAllowInsecureHTTP permits authenticating over plain http://. By
+// default credentials are only sent over https. Over http the tokens are
+// visible to, and can be relayed by, anyone on the network path, so this is
+// meant for local testing only.
+func WithClientAllowInsecureHTTP() ClientTransportOption {
+	return func(c *clientTransportConfig) {
+		c.allowHTTP = true
+	}
+}
+
 // ntlmCompatibleTransport returns a transport suitable for NTLM-within-SPNEGO:
 // a single connection per host with HTTP/2 disabled. NTLM binds its
 // half-finished handshake to the TCP connection the challenge arrived on, so
@@ -445,6 +683,23 @@ func ntlmCompatibleTransport() *http.Transport {
 // so every request reaches the target as the service account itself.
 //
 // spn is the target's Service Principal Name, e.g. "HTTP/api.example.local".
+//
+// Credentials are only sent to the host named in spn, and only over https. A
+// request to any other host - the target of a redirect, for instance - or over
+// plain http is passed to the base transport unauthenticated. Widen that with
+// WithClientAllowedHosts and WithClientAllowInsecureHTTP. An spn with no host
+// component is rejected unless WithClientAllowedHosts names the hosts.
+//
+// If the server returns a mutual authentication token it is verified and a
+// failure aborts the request. A response without one is accepted, so the
+// server's identity rests on TLS certificate validation; do not disable it.
+//
+// Over https each authentication is bound to the TLS connection it is sent on
+// (channel binding), which servers enforcing Extended Protection for
+// Authentication require and which keeps the token from being relayed over
+// another connection. The Kerberos token is bound only when the base transport
+// is an *http.Transport - the default, or one passed to
+// WithClientBaseTransport. Behind any other RoundTripper it is sent unbound.
 //
 // Pass WithNTLMFallback to also attempt NTLM-within-SPNEGO when the server
 // rejects Kerberos with a bare 401. This matches browser behaviour and is
@@ -474,7 +729,12 @@ func NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.Roun
 		cfg.base = ntlmCompatibleTransport()
 	}
 
-	transport, err := iauth.NewNegotiateTransport(spn, cfg.ntlmFallback, cfg.base)
+	transport, err := iauth.NewNegotiateTransport(spn, iauth.ClientConfig{
+		NTLMFallback:      cfg.ntlmFallback,
+		Base:              cfg.base,
+		AllowedHosts:      cfg.allowedHosts,
+		AllowInsecureHTTP: cfg.allowHTTP,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -518,6 +778,10 @@ const (
 	// seconds is generous while still failing fast against a hung server.
 	DefaultLdapTimeout = 5 * time.Second
 
+	// DefaultLdapMaxConcurrentLookups is the default cap on directory lookups
+	// in progress at once. See WithLDAPMaxConcurrentLookups.
+	DefaultLdapMaxConcurrentLookups = 32
+
 	// DefaultLdapTTL is the default maximum lifetime for a pooled LDAP connection.
 	// In Active Directory, Kerberos tickets typically expire after 10 hours.
 	// Rotating connections every 1 hour ensures they never encounter an expired ticket.
@@ -530,6 +794,11 @@ const (
 // that transparently refreshes the certificate in a background goroutine when
 // it is within refreshThreshold of expiry, enabling zero-downtime rotation.
 // Pass DefaultRefreshThreshold for the standard 7-day window.
+//
+// The store lookup is the substring, first-match search described on
+// GetWin32Cert; prefer GetCertificateFuncExact. Rotation depends on the lookup
+// finding the renewed certificate, so remove the superseded one from the store
+// once the renewal is in place.
 //
 // retryInterval is the minimum time between background refresh attempts. If
 // the store is temporarily unavailable (e.g. the renewed certificate has not
@@ -550,7 +819,15 @@ func GetCertificateFunc(certSubject string, store CertStore, refreshThreshold, r
 type CertificateSource = icert.CertificateSource
 
 // GetWin32Cert retrieves a certificate from the Windows certificate store by
-// Common Name and returns a CertificateSource. The certificate is validated
+// Common Name and returns a CertificateSource.
+//
+// The store is searched with a case-insensitive substring match on the whole
+// subject, and the first certificate found is used: "localhost" also matches a
+// certificate issued to "notlocalhost.example", and when a renewed certificate
+// sits beside the one it replaces, either may be picked. The certificate must
+// still pass validation, so this is a wrong-certificate risk rather than an
+// untrusted-certificate one. Prefer GetWin32CertExact, and keep only one
+// matching certificate in the store. The certificate is validated
 // before being returned: it must not be expired and must carry the
 // ExtKeyUsageServerAuth extended key usage.
 //
@@ -563,12 +840,59 @@ func GetWin32Cert(subject string, store CertStore) (*CertificateSource, error) {
 	return icert.GetWin32Cert(subject, store)
 }
 
+// GetWin32CertExact finds a certificate by exact name: subject must be the
+// certificate's common name or one of its DNS names, compared in full and
+// case-insensitively. Every certificate in the store is considered, so a
+// certificate with no subject that carries its names only as subject
+// alternative names is found, and one whose subject merely contains the name
+// is ignored.
+//
+// When several certificates carry the name - a renewed certificate beside the
+// one it replaces - the one that expires last is used; if it does not pass
+// validation or its private key cannot be reached, the next is tried.
+// The certificate is validated and must be closed as described on
+// GetWin32Cert.
+func GetWin32CertExact(subject string, store CertStore) (*CertificateSource, error) {
+	return icert.GetWin32CertExact(subject, store)
+}
+
+// GetCertificateFuncExact is GetCertificateFunc with the exact name lookup
+// described on GetWin32CertExact, used for the initial fetch and for every
+// background refresh. A refresh picks up a renewed certificate as soon as it
+// is in the store, even while the old one is still there. A refresh that
+// finds no usable certificate of that name is discarded and the cached
+// certificate keeps being served.
+func GetCertificateFuncExact(certSubject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error) {
+	return icert.GetCertificateFuncExact(certSubject, store, refreshThreshold, retryInterval)
+}
+
 // --- Server configuration ---
+
+// ConfigureChannelBinding prepares server for WithChannelBinding: it records,
+// for every TLS connection, the certificate the server presented, which the
+// SSPI middleware needs to check the client's channel binding.
+//
+// Call it after server.TLSConfig is set and before the server starts. The
+// TLSConfig must use GetCertificate or exactly one entry in Certificates;
+// GetConfigForClient is not supported. It wraps TLSConfig.GetCertificate and
+// server.ConnContext (preserving any already set), and switches TLS session
+// resumption off on that config, because a resumed handshake presents no
+// certificate to record. Every new connection therefore does a full handshake.
+func ConfigureChannelBinding(server *http.Server) error {
+	return iauth.ConfigureServerCertCapture(server)
+}
 
 // ConfigureNTLM sets the ConnContext on server so that each connection is
 // assigned a unique ID. This ID is required by the NTLM handler to correlate
 // the two-round token exchange across separate HTTP requests on the same
-// keep-alive connection. Only required when using NTLM authentication.
+// keep-alive connection. Required for NTLM. With Kerberos it lets a
+// Negotiate handshake that SSPI does not finish in one leg continue on the
+// connection; without it such a handshake is refused. Most Kerberos
+// handshakes finish in one leg.
+//
+// The NTLM middleware only accepts tokens over HTTP/1.x. HTTP/2 can stay
+// enabled on the server: the challenge is still sent over it, and browsers
+// respond by repeating the request over HTTP/1.1.
 func ConfigureNTLM(server *http.Server) {
 	connID := uint64(0)
 	existing := server.ConnContext

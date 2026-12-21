@@ -14,7 +14,6 @@ import (
 	"encoding/asn1"
 	"fmt"
 	"testing"
-	"time"
 
 	goasn1 "github.com/jcmturner/gofork/encoding/asn1"
 	"github.com/jcmturner/gokrb5/v8/asn1tools"
@@ -113,7 +112,10 @@ func (k *kerberos) acceptResponse(tok []byte) error {
 	if err := enc.Unmarshal(plain); err != nil {
 		return fmt.Errorf("AP-REP encrypted part: %v", err)
 	}
-	if !enc.CTime.Equal(k.auth.CTime) || enc.Cusec != k.auth.Cusec {
+	// KerberosTime carries whole seconds; the microseconds travel in cusec.
+	// The authenticator's CTime still holds the local clock's full
+	// precision, so compare it to the second.
+	if enc.CTime.Unix() != k.auth.CTime.Unix() || enc.Cusec != k.auth.Cusec {
 		return fmt.Errorf("AP-REP time %v/%d does not match the authenticator's %v/%d", enc.CTime, enc.Cusec, k.auth.CTime, k.auth.Cusec)
 	}
 	if len(enc.Subkey.KeyValue) > 0 {
@@ -205,7 +207,8 @@ func newSimulatedContext(t *testing.T) *kerberos {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth.CTime = auth.CTime.Truncate(time.Second) // as it survives DER
+	// CTime keeps its sub-second precision, as in a real AP-REQ: only whole
+	// seconds survive the trip through the AP-REP.
 	return &kerberos{sessionKey: randomKey(t), auth: auth}
 }
 

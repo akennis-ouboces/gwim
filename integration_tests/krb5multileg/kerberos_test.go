@@ -9,9 +9,12 @@ package krb5multileg
 // tests below exercise it against a simulated acceptor.
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
+	"encoding/binary"
 	"fmt"
 	"testing"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/jcmturner/gokrb5/v8/client"
 	krbcrypto "github.com/jcmturner/gokrb5/v8/crypto"
 	"github.com/jcmturner/gokrb5/v8/gssapi"
+	"github.com/jcmturner/gokrb5/v8/iana/adtype"
 	"github.com/jcmturner/gokrb5/v8/iana/asnAppTag"
 	"github.com/jcmturner/gokrb5/v8/iana/chksumtype"
 	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
@@ -40,6 +44,8 @@ const micFlagAcceptorSubkey = 0x04
 // kerberos is the client's half of one Kerberos GSS-API context.
 type kerberos struct {
 	cl         *client.Client
+	crealm     string
+	cname      types.PrincipalName
 	spn        string
 	tkt        messages.Ticket
 	sessionKey types.EncryptionKey
@@ -51,21 +57,69 @@ type kerberos struct {
 	acceptorSeq uint64
 }
 
-// apReq builds a GSS-API Kerberos AP-REQ with mutual authentication
-// requested, bound to cert when cert is not nil.
-func (k *kerberos) apReq(t *testing.T, cert *x509.Certificate) []byte {
+// binding is what an AP-REQ asserts about the TLS channel it is sent on.
+type binding struct {
+	// appData is the channel binding application data; nil sends no
+	// bindings (an all-zero hash), as a client that predates them does.
+	appData []byte
+	// claimCBT asserts KERB_AP_OPTIONS_CBT: "this client supports channel
+	// binding". Windows treats a client that claims it but sends no
+	// bindings differently from one that predates them.
+	claimCBT bool
+}
+
+// correctBinding binds to the certificate the server presented.
+func correctBinding(t *testing.T, cert *x509.Certificate) binding {
 	t.Helper()
-	auth, err := types.NewAuthenticator(k.cl.Credentials.Domain(), k.cl.Credentials.CName())
+	app, err := tlsServerEndPoint(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return binding{appData: app}
+}
+
+// wrongBinding binds to a certificate this server does not have, as a login
+// captured by another server and relayed here would be.
+func wrongBinding() binding {
+	sum := sha256.Sum256([]byte("a certificate this server does not have"))
+	return binding{appData: append([]byte("tls-server-end-point:"), sum[:]...)}
+}
+
+// MS-KILE 2.2.11: AD-AUTH-DATA-AP-OPTIONS carries KERB_AP_OPTIONS_CBT.
+const (
+	adAuthDataAPOptions = 143
+	kerbAPOptionsCBT    = 0x4000
+)
+
+// cbtAuthorizationData is the authenticator authorization data with which a
+// client claims channel binding support: AD-IF-RELEVANT wrapping
+// AD-AUTH-DATA-AP-OPTIONS = KERB_AP_OPTIONS_CBT.
+func cbtAuthorizationData() (types.AuthorizationData, error) {
+	opt := make([]byte, 4)
+	binary.LittleEndian.PutUint32(opt, kerbAPOptionsCBT)
+	inner, err := goasn1.Marshal(types.AuthorizationData{{ADType: adAuthDataAPOptions, ADData: opt}})
+	if err != nil {
+		return nil, err
+	}
+	return types.AuthorizationData{{ADType: adtype.ADIfRelevant, ADData: inner}}, nil
+}
+
+// apReq builds a GSS-API Kerberos AP-REQ with mutual authentication
+// requested, asserting b about the channel.
+func (k *kerberos) apReq(t *testing.T, b binding) []byte {
+	t.Helper()
+	auth, err := types.NewAuthenticator(k.crealm, k.cname)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var bnd []byte
-	if cert != nil {
-		app, err := tlsServerEndPoint(cert)
-		if err != nil {
+	if b.appData != nil {
+		bnd = channelBindingHash(b.appData)
+	}
+	if b.claimCBT {
+		if auth.AuthorizationData, err = cbtAuthorizationData(); err != nil {
 			t.Fatal(err)
 		}
-		bnd = channelBindingHash(app)
 	}
 	auth.Cksum = types.Checksum{CksumType: chksumtype.GSSAPI, Checksum: gssChecksum(bnd, gssFlags)}
 	req, err := messages.NewAPReq(k.tkt, k.sessionKey, auth)
@@ -73,12 +127,12 @@ func (k *kerberos) apReq(t *testing.T, cert *x509.Certificate) []byte {
 		t.Fatal(err)
 	}
 	types.SetFlag(&req.APOptions, flags.APOptionMutualRequired)
-	b, err := req.Marshal()
+	out, err := req.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
 	k.auth = auth
-	return krb5MechToken(tokAPReq, b)
+	return krb5MechToken(tokAPReq, out)
 }
 
 // acceptResponse processes the Kerberos token the server returned: an AP-REP
@@ -288,6 +342,71 @@ func TestMechListMIC_BothDirections(t *testing.T) {
 			// Over a different list it must not.
 			if err := k.verifyAcceptorMIC(b, mechTypeList([]asn1.ObjectIdentifier{oidKRB5})); err == nil {
 				t.Error("acceptor MIC verified over a different mechanism list")
+			}
+		})
+	}
+}
+
+// The authenticator carries exactly the binding asked for: the checksum's
+// Bnd field, and the CBT claim in its authorization data.
+func TestAPReq_AssertsBinding(t *testing.T) {
+	cert := &x509.Certificate{Raw: []byte("der"), SignatureAlgorithm: x509.SHA256WithRSA}
+	k := newSimulatedContext(t)
+	k.crealm, k.cname = "EXAMPLE.COM", types.NewPrincipalName(1, "alice")
+	k.tkt = messages.Ticket{TktVNO: 5, Realm: "EXAMPLE.COM", SName: types.NewPrincipalName(2, "HTTP/host.example.com")}
+	k.tkt.EncPart.EType = k.sessionKey.KeyType
+
+	right := correctBinding(t, cert)
+	for name, tt := range map[string]struct {
+		b       binding
+		wantBnd []byte
+		wantCBT bool
+	}{
+		"Correct":        {right, channelBindingHash(right.appData), false},
+		"Wrong":          {wrongBinding(), channelBindingHash(wrongBinding().appData), false},
+		"Missing":        {binding{}, make([]byte, 16), false},
+		"MissingClaimed": {binding{claimCBT: true}, make([]byte, 16), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, msg, err := parseKRB5MechToken(k.apReq(t, tt.b))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req messages.APReq
+			if err := req.Unmarshal(msg); err != nil {
+				t.Fatal(err)
+			}
+			plain, err := krbcrypto.DecryptEncPart(req.EncryptedAuthenticator, k.sessionKey, keyusage.AP_REQ_AUTHENTICATOR)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var a types.Authenticator
+			if err := a.Unmarshal(plain); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.Cksum.Checksum[4:20]; !bytes.Equal(got, tt.wantBnd) {
+				t.Errorf("Bnd = %x, want %x", got, tt.wantBnd)
+			}
+			if right := channelBindingHash(right.appData); name == "Wrong" && bytes.Equal(a.Cksum.Checksum[4:20], right) {
+				t.Error("the wrong binding equals the right one")
+			}
+			gotCBT := false
+			for _, e := range a.AuthorizationData {
+				if e.ADType != adtype.ADIfRelevant {
+					continue
+				}
+				var inner types.AuthorizationData
+				if _, err := goasn1.Unmarshal(e.ADData, &inner); err != nil {
+					t.Fatal(err)
+				}
+				for _, ie := range inner {
+					if ie.ADType == adAuthDataAPOptions && len(ie.ADData) == 4 && binary.LittleEndian.Uint32(ie.ADData)&kerbAPOptionsCBT != 0 {
+						gotCBT = true
+					}
+				}
+			}
+			if gotCBT != tt.wantCBT {
+				t.Errorf("CBT claimed = %v, want %v", gotCBT, tt.wantCBT)
 			}
 		})
 	}

@@ -47,6 +47,7 @@ var (
 	caFile         = flag.String("ca-file", "", "PEM file of CA certificates that issued the server's certificate (default: system roots)")
 	insecure       = flag.Bool("insecure", false, "skip TLS certificate verification (test servers only)")
 	channelBinding = flag.Bool("channel-binding", true, "send TLS channel bindings (needed when the server runs with -channel-binding required)")
+	serverBinding  = flag.String("server-channel-binding", "required", "the -channel-binding mode the server runs with (off, when-supported or required); sets what the channel binding tests expect")
 )
 
 func newKerberos(t *testing.T, u *url.URL) *kerberos {
@@ -78,7 +79,7 @@ func newKerberos(t *testing.T, u *url.URL) *kerberos {
 		t.Fatalf("getting a service ticket for %s: %v", spn, err)
 	}
 	t.Logf("service ticket for %s, session key type %d, as %s@%s", spn, key.KeyType, cl.Credentials.UserName(), cl.Credentials.Domain())
-	return &kerberos{cl: cl, spn: spn, tkt: tkt, sessionKey: key}
+	return &kerberos{cl: cl, crealm: cl.Credentials.Domain(), cname: cl.Credentials.CName(), spn: spn, tkt: tkt, sessionKey: key}
 }
 
 // leg is one HTTP round trip of the login, as recorded for the log.
@@ -90,11 +91,38 @@ type leg struct {
 	conn     string // local address of the connection used
 }
 
+// outcome is how a login ended.
+type outcome struct {
+	legs []leg
+	k    *kerberos
+	body string
+	ok   bool // the server answered 200
+	// When the server refused: the leg it refused on and what it said.
+	refusedAt int
+	refusal   string
+}
+
+// bindFunc chooses the binding an AP-REQ asserts, given the certificate the
+// server presented on the connection.
+type bindFunc func(t *testing.T, cert *x509.Certificate) binding
+
+// flagBinding is the binding the positive tests send: the correct one,
+// unless -channel-binding=false.
+func flagBinding(t *testing.T, cert *x509.Certificate) binding {
+	if !*channelBinding {
+		return binding{}
+	}
+	return correctBinding(t, cert)
+}
+
 // login runs the HTTP Negotiate exchange. mechs is the mechanism list
 // offered; with optimistic, the first request already carries the Kerberos
 // AP-REQ (the usual one-leg login), otherwise it carries none and the server
-// has to ask for it.
-func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs []leg, k *kerberos, body string) {
+// has to ask for it. bind chooses what the AP-REQ asserts about the channel.
+//
+// A refusal is returned in the outcome; a reply that breaks the protocol
+// fails the test.
+func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool, bind bindFunc) outcome {
 	t.Helper()
 	if *serverURL == "" {
 		t.Skip("no -server-url given")
@@ -103,7 +131,8 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs [
 	if err != nil || u.Scheme != "https" {
 		t.Fatalf("-server-url %q must be an https URL (err %v)", *serverURL, err)
 	}
-	k = newKerberos(t, u)
+	o := outcome{k: newKerberos(t, u)}
+	k := o.k
 	httpc := newHTTPClient(t)
 	mechTypes := mechTypeList(mechs)
 
@@ -116,7 +145,7 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs [
 		// The connection is not open yet, so its certificate is not known:
 		// fetch it with an unauthenticated request on the same connection.
 		cert = probeCertificate(t, httpc, u.String())
-		token = negTokenInit(mechs, k.apReq(t, bindTo(cert)))
+		token = negTokenInit(mechs, k.apReq(t, bind(t, cert)))
 		sentAPReq = true
 	} else {
 		token = negTokenInit(mechs, nil)
@@ -153,8 +182,8 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs [
 			l.got = describeResp(r)
 			if r.responseToken != nil {
 				if err := k.acceptResponse(r.responseToken); err != nil {
-					legs = append(legs, l)
-					logLegs(t, legs)
+					o.legs = append(o.legs, l)
+					logLegs(t, o.legs)
 					t.Fatalf("leg %d: %v", i+1, err)
 				}
 			}
@@ -171,15 +200,19 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs [
 				micNeeded = true
 			}
 		}
-		legs = append(legs, l)
+		o.legs = append(o.legs, l)
 
 		if resp.StatusCode == http.StatusOK {
-			logLegs(t, legs)
-			return legs, k, string(b)
+			logLegs(t, o.legs)
+			o.ok, o.body = true, string(b)
+			return o
 		}
 		if resp.StatusCode != http.StatusUnauthorized || !hasTok || (r != nil && r.negState == negReject) {
-			logLegs(t, legs)
-			t.Fatalf("leg %d: refused with %d %q, body %q", i+1, resp.StatusCode, resp.Header.Get("WWW-Authenticate"), strings.TrimSpace(string(b)))
+			logLegs(t, o.legs)
+			o.refusedAt = i + 1
+			o.refusal = fmt.Sprintf("%d %q, body %q", resp.StatusCode, resp.Header.Get("WWW-Authenticate"), strings.TrimSpace(string(b)))
+			t.Logf("refused at leg %d: %s", o.refusedAt, o.refusal)
+			return o
 		}
 
 		// The server wants another leg. Send what SPNEGO calls for next.
@@ -188,7 +221,7 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs [
 			if r.supportedMech != nil && !r.supportedMech.Equal(oidKRB5) && !r.supportedMech.Equal(oidMSKRB5) {
 				t.Fatalf("leg %d: server chose mechanism %v, not Kerberos", i+1, r.supportedMech)
 			}
-			token = negTokenResp(k.apReq(t, bindTo(cert)), nil)
+			token = negTokenResp(k.apReq(t, bind(t, cert)), nil)
 			sentAPReq = true
 			sent = "AP-REQ"
 		case k.mutual && micNeeded && !sentMIC:
@@ -196,21 +229,20 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool) (legs [
 			sentMIC = true
 			sent = "mechListMIC"
 		default:
-			logLegs(t, legs)
+			logLegs(t, o.legs)
 			t.Fatalf("leg %d: server asked for another leg, but the client has nothing more to send", i+1)
 		}
 	}
-	logLegs(t, legs)
+	logLegs(t, o.legs)
 	t.Fatal("no answer after 5 legs")
-	return nil, nil, ""
+	return o
 }
 
 // The usual login: the AP-REQ goes in the first request. One leg. This is
 // the baseline that shows the ticket, SPN, TLS and channel binding are set up
 // right before the multi-leg tests are read.
 func TestBaseline_OptimisticSingleLeg(t *testing.T) {
-	legs, k, body := login(t, []asn1.ObjectIdentifier{oidKRB5}, true)
-	checkLogin(t, legs, k, body, 1)
+	checkLogin(t, login(t, []asn1.ObjectIdentifier{oidKRB5}, true, flagBinding), 1)
 }
 
 // No optimistic token: the first request only offers Kerberos, the server
@@ -218,8 +250,7 @@ func TestBaseline_OptimisticSingleLeg(t *testing.T) {
 // on the same connection. At least two legs, through the server's
 // continuation path.
 func TestMultiLeg_NoOptimisticToken(t *testing.T) {
-	legs, k, body := login(t, []asn1.ObjectIdentifier{oidKRB5}, false)
-	checkLogin(t, legs, k, body, 2)
+	checkLogin(t, login(t, []asn1.ObjectIdentifier{oidKRB5}, false, flagBinding), 2)
 }
 
 // A mechanism the server does not implement is offered first, so Kerberos
@@ -227,27 +258,94 @@ func TestMultiLeg_NoOptimisticToken(t *testing.T) {
 // exchange a mechListMIC once Kerberos is established. Typically three legs:
 // mechanism list; AP-REQ; client MIC.
 func TestMultiLeg_DecoyMechanismFirst(t *testing.T) {
-	legs, k, body := login(t, []asn1.ObjectIdentifier{oidDecoy, oidKRB5}, false)
-	checkLogin(t, legs, k, body, 2)
-	if len(legs) < 3 {
-		t.Logf("note: %d legs; the server completed without waiting for the client's mechListMIC", len(legs))
+	o := login(t, []asn1.ObjectIdentifier{oidDecoy, oidKRB5}, false, flagBinding)
+	checkLogin(t, o, 2)
+	if o.ok && len(o.legs) < 3 {
+		t.Logf("note: %d legs; the server completed without waiting for the client's mechListMIC", len(o.legs))
 	}
 }
 
-func checkLogin(t *testing.T, legs []leg, k *kerberos, body string, minLegs int) {
-	t.Helper()
-	if len(legs) < minLegs {
-		t.Errorf("%d legs, want at least %d", len(legs), minLegs)
+// Bindings the server must refuse, depending on the mode it runs with
+// (-server-channel-binding). Each runs as a one-leg login and as a
+// multi-leg one, where the AP-REQ arrives on the continuation leg.
+//
+//	client sends                          off     when-supported  required
+//	no bindings (pre-binding client)      accept  accept          refuse
+//	no bindings, but claims support       accept  refuse          refuse
+//	bindings for another certificate      accept  refuse          refuse
+func TestChannelBinding_Enforcement(t *testing.T) {
+	mode := *serverBinding
+	if mode != "off" && mode != "when-supported" && mode != "required" {
+		t.Fatalf("-server-channel-binding %q: use off, when-supported or required", mode)
 	}
-	for i, l := range legs[1:] {
-		if l.conn != legs[0].conn {
-			t.Errorf("leg %d used connection %s, leg 1 used %s; a multi-leg login must stay on one connection", i+2, l.conn, legs[0].conn)
+	if *serverURL == "" {
+		t.Skip("no -server-url given")
+	}
+	// Control: the correct binding gets in. Without this, a broken setup
+	// would pass every "must refuse" case below.
+	if o := login(t, []asn1.ObjectIdentifier{oidKRB5}, true, correctBinding); !o.ok {
+		t.Fatalf("control login with the correct binding was refused (%s); fix the setup before reading these results", o.refusal)
+	}
+
+	cases := []struct {
+		name         string
+		bind         bindFunc
+		refusedUnder map[string]bool
+	}{
+		{"Missing", func(*testing.T, *x509.Certificate) binding { return binding{} },
+			map[string]bool{"required": true}},
+		{"MissingFromCapableClient", func(*testing.T, *x509.Certificate) binding { return binding{claimCBT: true} },
+			map[string]bool{"when-supported": true, "required": true}},
+		{"WrongCertificate", func(*testing.T, *x509.Certificate) binding { return wrongBinding() },
+			map[string]bool{"when-supported": true, "required": true}},
+	}
+	flows := []struct {
+		name       string
+		optimistic bool
+		apReqLeg   int // the leg that carries the AP-REQ
+	}{{"OneLeg", true, 1}, {"MultiLeg", false, 2}}
+
+	for _, c := range cases {
+		for _, f := range flows {
+			t.Run(c.name+"/"+f.name, func(t *testing.T) {
+				o := login(t, []asn1.ObjectIdentifier{oidKRB5}, f.optimistic, c.bind)
+				if !c.refusedUnder[mode] {
+					if !o.ok {
+						t.Fatalf("refused under %s, want accepted: %s", mode, o.refusal)
+					}
+					return
+				}
+				if o.ok {
+					t.Fatalf("accepted under %s, want refused; body %q", mode, strings.TrimSpace(o.body))
+				}
+				if o.refusedAt != f.apReqLeg {
+					t.Errorf("refused at leg %d, want the AP-REQ's leg %d", o.refusedAt, f.apReqLeg)
+				}
+				if o.k.mutual {
+					t.Error("the server sent an AP-REP for a login it refused")
+				}
+			})
 		}
 	}
-	if !k.mutual {
+}
+
+func checkLogin(t *testing.T, o outcome, minLegs int) {
+	t.Helper()
+	if !o.ok {
+		t.Fatalf("refused at leg %d: %s", o.refusedAt, o.refusal)
+	}
+	if len(o.legs) < minLegs {
+		t.Errorf("%d legs, want at least %d", len(o.legs), minLegs)
+	}
+	for i, l := range o.legs[1:] {
+		if l.conn != o.legs[0].conn {
+			t.Errorf("leg %d used connection %s, leg 1 used %s; a multi-leg login must stay on one connection", i+2, l.conn, o.legs[0].conn)
+		}
+	}
+	if !o.k.mutual {
 		t.Error("the server never returned an AP-REP, so it was not authenticated to the client")
 	}
-	t.Logf("authenticated; response body: %q", strings.TrimSpace(body))
+	t.Logf("authenticated; response body: %q", strings.TrimSpace(o.body))
 }
 
 // --- plumbing ---
@@ -294,13 +392,6 @@ func probeCertificate(t *testing.T, c *http.Client, u string) *x509.Certificate 
 		t.Fatal("no TLS server certificate")
 	}
 	return resp.TLS.PeerCertificates[0]
-}
-
-func bindTo(cert *x509.Certificate) *x509.Certificate {
-	if !*channelBinding {
-		return nil
-	}
-	return cert
 }
 
 // negotiateToken returns the token of the response's Negotiate challenge, if

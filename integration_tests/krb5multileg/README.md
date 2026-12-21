@@ -23,15 +23,39 @@ first choice with a MIC exchange. The tests use both:
 | `TestMultiLeg_NoOptimisticToken` | `[krb5]`, no token; then the AP-REQ | 2 |
 | `TestMultiLeg_DecoyMechanismFirst` | `[decoy, krb5]`, no token; then the AP-REQ; then the client's mechListMIC | 2-3 |
 
+`TestChannelBinding_Enforcement` checks the other half of channel binding:
+that the server refuses what it must. The client builds the Kerberos
+authenticator itself, so it can send any binding. Tell it the mode the server
+runs with (`-server-channel-binding`, default `required`) and it expects:
+
+| Client sends | `off` | `when-supported` | `required` |
+|---|---|---|---|
+| no bindings, as a client that predates them | accept | accept | refuse |
+| no bindings, but claims binding support (`KERB_AP_OPTIONS_CBT`) | accept | refuse | refuse |
+| bindings for another certificate, as a relayed login | accept | refuse | refuse |
+
+Each case runs as a one-leg login and as a multi-leg one, so the
+continuation path is checked too. A refusal must come on the leg that carried
+the AP-REQ, with no AP-REP. The test first logs in with the correct binding as
+a control, so a broken setup cannot pass as a refusal.
+
+To cover every cell, restart the server with each `-channel-binding` mode and
+run the test with the matching `-server-channel-binding`:
+
+```sh
+go test -tags integration -v -count=1 -run TestChannelBinding . -args \
+    -server-url https://websrv.corp.example.com:8443/ -server-channel-binding when-supported
+```
+
 The decoy is an OID under IANA's documentation enterprise number, which no
 server implements. Each test checks that every leg used the same connection and
 that the server's AP-REP decrypts and matches the authenticator (mutual
 authentication). The decoy test also verifies the server's mechListMIC.
 
-These multi-leg flows are what the protocol specifies, but have not yet been run
-against a domain controller. If Windows answers a request without an
-optimistic token differently, the test fails with a log of each leg showing
-what came back.
+All three tests have passed against a gwim server on Windows, with an
+Active Directory domain controller (December 2026). If a future Windows
+release answers a request without an optimistic token differently, the test
+fails with a log of each leg showing what came back.
 
 ## Setup
 
@@ -76,7 +100,8 @@ go test -tags integration -v -count=1 . -args \
 | `-ccache` | `$KRB5CCNAME`, then `/tmp/krb5cc_<uid>` (Windows: none) |
 | `-ca-file` | system roots |
 | `-insecure` | off; skips certificate verification |
-| `-channel-binding` | on |
+| `-channel-binding` | on; with `false` the positive tests send no bindings |
+| `-server-channel-binding` | `required`; the server's mode, which sets what `TestChannelBinding_Enforcement` expects |
 
 ### From PowerShell on Windows
 

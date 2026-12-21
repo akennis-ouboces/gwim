@@ -201,3 +201,74 @@ func TestOnServerNotConfigured_Fallbacks(t *testing.T) {
 		})
 	}
 }
+
+// Calling ConfigureServer a second time - with the same mode or another -
+// leaves a server that still works: every connection gets its own non-zero
+// ID, and when either call turned capture on, the presented certificate is
+// recorded and the request passes the check of the stricter mode.
+func TestConfigureServer_TwiceStillWorks(t *testing.T) {
+	cert := testCert(t, x509.ECDSAWithSHA256)
+	for name, modes := range map[string][2]ChannelBindingMode{
+		"OffThenOff":           {ChannelBindingOff, ChannelBindingOff},
+		"OffThenRequired":      {ChannelBindingOff, ChannelBindingRequired},
+		"RequiredThenOff":      {ChannelBindingRequired, ChannelBindingOff},
+		"RequiredThenRequired": {ChannelBindingRequired, ChannelBindingRequired},
+	} {
+		t.Run(name, func(t *testing.T) {
+			strictest := max(modes[0], modes[1])
+			type seen struct {
+				id   uint64
+				leaf *x509.Certificate
+				err  error
+			}
+			got := make(chan seen, 2)
+			srv := &http.Server{
+				TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var s seen
+					s.id, s.err = serverConnection(r, strictest)
+					if h, ok := r.Context().Value(ContextKeyServerCert).(*ServerCertHolder); ok {
+						s.leaf = h.Load()
+					}
+					got <- s
+				}),
+			}
+			for _, m := range modes {
+				if err := ConfigureServer(srv, m); err != nil {
+					t.Fatalf("ConfigureServer(%v): %v", m, err)
+				}
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			go srv.ServeTLS(ln, "", "")
+			t.Cleanup(func() { srv.Close() })
+
+			pool := x509.NewCertPool()
+			pool.AddCert(cert.Leaf)
+			// One connection per request, so the two IDs must differ.
+			tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, DisableKeepAlives: true}
+			t.Cleanup(tr.CloseIdleConnections)
+			var ids []uint64
+			for i := 0; i < 2; i++ {
+				resp, err := (&http.Client{Transport: tr}).Get("https://" + ln.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				s := <-got
+				if s.err != nil {
+					t.Fatalf("request %d failed the configuration check: %v", i+1, s.err)
+				}
+				if strictest != ChannelBindingOff && (s.leaf == nil || !s.leaf.Equal(cert.Leaf)) {
+					t.Errorf("request %d: recorded certificate %v, want the one presented", i+1, s.leaf)
+				}
+				ids = append(ids, s.id)
+			}
+			if ids[0] == 0 || ids[0] == ids[1] {
+				t.Errorf("connection IDs %v, want two distinct non-zero IDs", ids)
+			}
+		})
+	}
+}

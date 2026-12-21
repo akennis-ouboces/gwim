@@ -39,6 +39,9 @@ continuation path is checked too. A refusal must come on the leg that carried
 the AP-REQ, with no AP-REP. The test first logs in with the correct binding as
 a control, so a broken setup cannot pass as a refusal.
 
+Every cell of this table has been confirmed against a gwim server on Windows
+with an Active Directory domain controller (December 2026).
+
 To cover every cell, restart the server with each `-channel-binding` mode and
 run the test with the matching `-server-channel-binding`:
 
@@ -46,6 +49,18 @@ run the test with the matching `-server-channel-binding`:
 go test -tags integration -v -count=1 -run TestChannelBinding . -args \
     -server-url https://websrv.corp.example.com:8443/ -server-channel-binding when-supported
 ```
+
+Two more tests try logins an attacker could attempt:
+
+| Test | What it sends | Expected |
+|---|---|---|
+| `TestReplay_CapturedLoginRefused` | a Negotiate header the server has just accepted, again: on the same connection, and on a new one | refused. Channel binding cannot stop this - the replay reaches the same server, so its binding is correct - only Kerberos' replay check can |
+| `TestWrongService_TicketForAnotherServiceRefused` | a valid ticket for another service (`-other-spn`, default `HOST/<first KDC in krb5.conf>`), one-leg and multi-leg | refused on the AP-REQ's leg, with no AP-REP |
+
+Both first log in normally as a control. Run the replay test under each
+server `-channel-binding` mode: gwim asks Windows for replay detection
+explicitly only when binding is on, so `off` is the mode it tells you most
+about.
 
 The decoy is an OID under IANA's documentation enterprise number, which no
 server implements. Each test checks that every leg used the same connection and
@@ -101,6 +116,7 @@ go test -tags integration -v -count=1 . -args \
 | `-ca-file` | system roots |
 | `-insecure` | off; skips certificate verification |
 | `-channel-binding` | on; with `false` the positive tests send no bindings |
+| `-other-spn` | `HOST/<first KDC in krb5.conf>`; another service's principal, for `TestWrongService` |
 | `-server-channel-binding` | `required`; the server's mode, which sets what `TestChannelBinding_Enforcement` expects |
 
 ### From PowerShell on Windows

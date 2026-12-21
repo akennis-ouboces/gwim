@@ -52,6 +52,13 @@ var (
 
 func newKerberos(t *testing.T, u *url.URL) *kerberos {
 	t.Helper()
+	cl, _ := newKrbClient(t)
+	return newKerberosFor(t, cl, firstNonEmpty(*spnFlag, "HTTP/"+u.Hostname()))
+}
+
+// newKrbClient loads krb5.conf and the credential cache.
+func newKrbClient(t *testing.T) (*client.Client, *krbconfig.Config) {
+	t.Helper()
 	confPath := firstNonEmpty(*krb5Conf, os.Getenv("KRB5_CONFIG"), defaultKrb5Conf())
 	cfg, err := krbconfig.Load(confPath)
 	if err != nil {
@@ -73,7 +80,12 @@ func newKerberos(t *testing.T, u *url.URL) *kerberos {
 	if err != nil {
 		t.Fatalf("creating Kerberos client from %s: %v", cc, err)
 	}
-	spn := firstNonEmpty(*spnFlag, "HTTP/"+u.Hostname())
+	return cl, cfg
+}
+
+// newKerberosFor starts a context with a service ticket for spn.
+func newKerberosFor(t *testing.T, cl *client.Client, spn string) *kerberos {
+	t.Helper()
 	tkt, key, err := cl.GetServiceTicket(spn)
 	if err != nil {
 		t.Fatalf("getting a service ticket for %s: %v", spn, err)
@@ -119,10 +131,12 @@ func flagBinding(t *testing.T, cert *x509.Certificate) binding {
 // offered; with optimistic, the first request already carries the Kerberos
 // AP-REQ (the usual one-leg login), otherwise it carries none and the server
 // has to ask for it. bind chooses what the AP-REQ asserts about the channel.
+// k is the Kerberos context to log in with; nil gets a ticket for the
+// server's own SPN.
 //
 // A refusal is returned in the outcome; a reply that breaks the protocol
 // fails the test.
-func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool, bind bindFunc) outcome {
+func login(t *testing.T, k *kerberos, mechs []asn1.ObjectIdentifier, optimistic bool, bind bindFunc) outcome {
 	t.Helper()
 	if *serverURL == "" {
 		t.Skip("no -server-url given")
@@ -131,8 +145,10 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool, bind bi
 	if err != nil || u.Scheme != "https" {
 		t.Fatalf("-server-url %q must be an https URL (err %v)", *serverURL, err)
 	}
-	o := outcome{k: newKerberos(t, u)}
-	k := o.k
+	if k == nil {
+		k = newKerberos(t, u)
+	}
+	o := outcome{k: k}
 	httpc := newHTTPClient(t)
 	mechTypes := mechTypeList(mechs)
 
@@ -242,7 +258,7 @@ func login(t *testing.T, mechs []asn1.ObjectIdentifier, optimistic bool, bind bi
 // the baseline that shows the ticket, SPN, TLS and channel binding are set up
 // right before the multi-leg tests are read.
 func TestBaseline_OptimisticSingleLeg(t *testing.T) {
-	checkLogin(t, login(t, []asn1.ObjectIdentifier{oidKRB5}, true, flagBinding), 1)
+	checkLogin(t, login(t, nil, []asn1.ObjectIdentifier{oidKRB5}, true, flagBinding), 1)
 }
 
 // No optimistic token: the first request only offers Kerberos, the server
@@ -250,7 +266,7 @@ func TestBaseline_OptimisticSingleLeg(t *testing.T) {
 // on the same connection. At least two legs, through the server's
 // continuation path.
 func TestMultiLeg_NoOptimisticToken(t *testing.T) {
-	checkLogin(t, login(t, []asn1.ObjectIdentifier{oidKRB5}, false, flagBinding), 2)
+	checkLogin(t, login(t, nil, []asn1.ObjectIdentifier{oidKRB5}, false, flagBinding), 2)
 }
 
 // A mechanism the server does not implement is offered first, so Kerberos
@@ -258,7 +274,7 @@ func TestMultiLeg_NoOptimisticToken(t *testing.T) {
 // exchange a mechListMIC once Kerberos is established. Typically three legs:
 // mechanism list; AP-REQ; client MIC.
 func TestMultiLeg_DecoyMechanismFirst(t *testing.T) {
-	o := login(t, []asn1.ObjectIdentifier{oidDecoy, oidKRB5}, false, flagBinding)
+	o := login(t, nil, []asn1.ObjectIdentifier{oidDecoy, oidKRB5}, false, flagBinding)
 	checkLogin(t, o, 2)
 	if o.ok && len(o.legs) < 3 {
 		t.Logf("note: %d legs; the server completed without waiting for the client's mechListMIC", len(o.legs))
@@ -283,7 +299,7 @@ func TestChannelBinding_Enforcement(t *testing.T) {
 	}
 	// Control: the correct binding gets in. Without this, a broken setup
 	// would pass every "must refuse" case below.
-	if o := login(t, []asn1.ObjectIdentifier{oidKRB5}, true, correctBinding); !o.ok {
+	if o := login(t, nil, []asn1.ObjectIdentifier{oidKRB5}, true, correctBinding); !o.ok {
 		t.Fatalf("control login with the correct binding was refused (%s); fix the setup before reading these results", o.refusal)
 	}
 
@@ -308,7 +324,7 @@ func TestChannelBinding_Enforcement(t *testing.T) {
 	for _, c := range cases {
 		for _, f := range flows {
 			t.Run(c.name+"/"+f.name, func(t *testing.T) {
-				o := login(t, []asn1.ObjectIdentifier{oidKRB5}, f.optimistic, c.bind)
+				o := login(t, nil, []asn1.ObjectIdentifier{oidKRB5}, f.optimistic, c.bind)
 				if !c.refusedUnder[mode] {
 					if !o.ok {
 						t.Fatalf("refused under %s, want accepted: %s", mode, o.refusal)

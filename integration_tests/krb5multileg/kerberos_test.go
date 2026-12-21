@@ -135,6 +135,36 @@ func (k *kerberos) apReq(t *testing.T, b binding) []byte {
 	return krb5MechToken(tokAPReq, out)
 }
 
+// krbError is a KRB-ERROR the server sent in place of an AP-REP: Kerberos'
+// way of refusing an AP-REQ. Windows may carry it in a SPNEGO accept-incomplete
+// reply, leaving the client a leg in which to retry.
+type krbError struct {
+	code int32
+	text string
+}
+
+// Error codes from RFC 4120 section 7.5.9 that these tests meet.
+var krbErrorNames = map[int32]string{
+	31: "KRB_AP_ERR_BAD_INTEGRITY",
+	32: "KRB_AP_ERR_TKT_EXPIRED",
+	34: "KRB_AP_ERR_REPEAT",
+	35: "KRB_AP_ERR_NOT_US",
+	37: "KRB_AP_ERR_SKEW",
+	41: "KRB_AP_ERR_MODIFIED",
+}
+
+func (e *krbError) Error() string {
+	name := krbErrorNames[e.code]
+	if name == "" {
+		name = "unknown"
+	}
+	s := fmt.Sprintf("KRB-ERROR %d (%s)", e.code, name)
+	if e.text != "" {
+		s += ": " + e.text
+	}
+	return s
+}
+
 // acceptResponse processes the Kerberos token the server returned: an AP-REP
 // is decrypted and checked against the authenticator that was sent, which is
 // what proves the server holds the service key.
@@ -149,7 +179,7 @@ func (k *kerberos) acceptResponse(tok []byte) error {
 		if err := e.Unmarshal(msg); err != nil {
 			return fmt.Errorf("server sent a KRB-ERROR that does not parse: %v", err)
 		}
-		return fmt.Errorf("server sent KRB-ERROR %d: %s", e.ErrorCode, e.EText)
+		return &krbError{code: e.ErrorCode, text: e.EText}
 	case string(tokAPRep):
 	default:
 		return fmt.Errorf("unexpected Kerberos token ID %x", id)

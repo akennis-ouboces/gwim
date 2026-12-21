@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -112,6 +113,8 @@ type outcome struct {
 	// When the server refused: the leg it refused on and what it said.
 	refusedAt int
 	refusal   string
+	// krbError is set when the refusal was a KRB-ERROR from the server.
+	krbError *krbError
 }
 
 // bindFunc chooses the binding an AP-REQ asserts, given the certificate the
@@ -200,7 +203,19 @@ func login(t *testing.T, k *kerberos, mechs []asn1.ObjectIdentifier, optimistic 
 				if err := k.acceptResponse(r.responseToken); err != nil {
 					o.legs = append(o.legs, l)
 					logLegs(t, o.legs)
-					t.Fatalf("leg %d: %v", i+1, err)
+					var ke *krbError
+					if !errors.As(err, &ke) {
+						t.Fatalf("leg %d: %v", i+1, err)
+					}
+					// Kerberos refused the AP-REQ. However the SPNEGO state
+					// reads, nothing was authenticated.
+					if resp.StatusCode == http.StatusOK {
+						t.Fatalf("leg %d: the server answered 200 together with %v", i+1, ke)
+					}
+					o.refusedAt, o.krbError = i+1, ke
+					o.refusal = fmt.Sprintf("%d with %v", resp.StatusCode, ke)
+					t.Logf("refused at leg %d: %s", o.refusedAt, o.refusal)
+					return o
 				}
 			}
 			if r.mechListMIC != nil {

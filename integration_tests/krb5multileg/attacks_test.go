@@ -146,6 +146,12 @@ func TestWrongService_TicketForAnotherServiceRefused(t *testing.T) {
 			if o.k.mutual {
 				t.Error("the server sent an AP-REP for a ticket it should not be able to read")
 			}
+			// Kerberos reports a ticket the server cannot decrypt as
+			// KRB_AP_ERR_MODIFIED. A plain refusal, with no KRB-ERROR, is
+			// also a refusal.
+			if o.krbError != nil && o.krbError.code != 41 {
+				t.Errorf("refused with %v, want KRB_AP_ERR_MODIFIED (41)", o.krbError)
+			}
 		})
 	}
 }

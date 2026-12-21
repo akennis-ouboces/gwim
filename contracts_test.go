@@ -81,10 +81,87 @@ func TestZeroValueProviders(t *testing.T) {
 	}
 }
 
-func TestServerConfigurationNeedsAServer(t *testing.T) {
-	panicsWith(t, "ConfigureNTLM", func() { ConfigureNTLM(nil) })
-	if err := ConfigureChannelBinding(nil); err == nil {
-		t.Error("ConfigureChannelBinding(nil) succeeded")
+func TestConfigureServerNeedsAServerAndAProvider(t *testing.T) {
+	p, err := NewSSPIProvider()
+	if err != nil {
+		t.Fatalf("NewSSPIProvider: %v", err)
+	}
+	defer p.Close()
+	if err := ConfigureServer(nil, p); err == nil {
+		t.Error("ConfigureServer(nil, p) succeeded")
+	}
+	if err := ConfigureServer(&http.Server{}, nil); err == nil {
+		t.Error("ConfigureServer(srv, nil) succeeded")
+	}
+	if err := ConfigureServer(&http.Server{}, &SSPIProvider{}); err == nil {
+		t.Error("ConfigureServer accepted a zero-value SSPIProvider")
+	}
+}
+
+// Channel binding needs a TLS config to capture certificates from; asking
+// for it without one is a startup error, not a runtime surprise.
+func TestConfigureServer_ChannelBindingNeedsTLSConfig(t *testing.T) {
+	p, err := NewSSPIProvider(WithChannelBinding(ChannelBindingRequired))
+	if err != nil {
+		t.Fatalf("NewSSPIProvider: %v", err)
+	}
+	defer p.Close()
+	if err := ConfigureServer(&http.Server{}, p); err == nil {
+		t.Error("ConfigureServer enabled channel binding on a server with no TLSConfig")
+	}
+}
+
+// Forgetting ConfigureServer refuses every request - the very first
+// challenge included - through OnServerNotConfigured.
+func TestMiddlewareRefusesUnconfiguredServer(t *testing.T) {
+	for _, ntlm := range []bool{false, true} {
+		var opts []SSPIOption
+		if ntlm {
+			opts = append(opts, WithNTLM())
+		}
+		var got error
+		opts = append(opts, WithSSPIErrorHandlers(AuthErrorHandlers{
+			OnServerNotConfigured: func(w http.ResponseWriter, r *http.Request, err error) {
+				got = err
+				http.Error(w, "not configured", http.StatusInternalServerError)
+			},
+		}))
+		p, err := NewSSPIProvider(opts...)
+		if err != nil {
+			t.Fatalf("NewSSPIProvider: %v", err)
+		}
+		reached := false
+		h := p.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest("GET", "/", nil))
+		p.Close()
+		if reached || rr.Code != http.StatusInternalServerError || !errors.Is(got, ErrServerNotConfigured) {
+			t.Errorf("ntlm=%v: reached=%v code=%d err=%v; want refused with ErrServerNotConfigured", ntlm, reached, rr.Code, got)
+		}
+	}
+}
+
+// On a configured server the middleware gets past the configuration check
+// and challenges an anonymous client as usual.
+func TestMiddlewareChallengesOnConfiguredServer(t *testing.T) {
+	p, err := NewSSPIProvider()
+	if err != nil {
+		t.Fatalf("NewSSPIProvider: %v", err)
+	}
+	defer p.Close()
+	ts := httptest.NewUnstartedServer(p.Middleware(http.NotFoundHandler()))
+	if err := ConfigureServer(ts.Config, p); err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+	ts.Start()
+	defer ts.Close()
+	resp, err := http.Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != "Negotiate" {
+		t.Errorf("status %d, WWW-Authenticate %q; want a 401 Negotiate challenge", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
 	}
 }
 

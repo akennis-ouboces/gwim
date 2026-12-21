@@ -27,14 +27,27 @@ func main() {
 	ldapUsersDN := flag.String("ldap-users-dn", "", "The DN for users in the LDAP server")
 	ldapServiceAccountSPN := flag.String("ldap-service-account-spn", "", "The SPN for the service account in the LDAP server")
 	allowedDomains := flag.String("allowed-domains", "", "Comma-separated domains users may authenticate from, e.g. \"CORP,corp.example.com\" (list both the NetBIOS and DNS forms). Empty accepts any trusted domain")
+	channelBinding := flag.String("channel-binding", "off", "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
 	flag.Parse()
 
-	if err := runMinServer(*serverAddr, *certSubject, *certFromCurrentUser, *useNTLM, *ldapAddress, *ldapUsersDN, *ldapServiceAccountSPN, *allowedDomains); err != nil {
+	if err := runMinServer(*serverAddr, *certSubject, *certFromCurrentUser, *useNTLM, *ldapAddress, *ldapUsersDN, *ldapServiceAccountSPN, *allowedDomains, *channelBinding); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM bool, ldapAddress, ldapUsersDN, ldapServiceAccountSPN, allowedDomains string) error {
+func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM bool, ldapAddress, ldapUsersDN, ldapServiceAccountSPN, allowedDomains, channelBinding string) error {
+	var bindingMode gwim.ChannelBindingMode
+	switch channelBinding {
+	case "", "off":
+		bindingMode = gwim.ChannelBindingOff
+	case "when-supported":
+		bindingMode = gwim.ChannelBindingWhenSupported
+	case "required":
+		bindingMode = gwim.ChannelBindingRequired
+	default:
+		return fmt.Errorf("invalid --channel-binding %q: use off, when-supported or required", channelBinding)
+	}
+
 	// The group provider needs all three LDAP flags; with any missing it is
 	// left out rather than failing startup.
 	ldapEnabled := ldapAddress != "" && ldapUsersDN != "" && ldapServiceAccountSPN != ""
@@ -78,7 +91,13 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 	// (or a local account on this machine) is indistinguishable by username.
 	if allowedDomains != "" {
 		sspiOpts = append(sspiOpts, gwim.WithAllowedDomains(strings.Split(allowedDomains, ",")...))
+	} else {
+		log.Println("Warning: --allowed-domains not set, users from any trusted domain will be accepted.")
 	}
+	// Channel binding ties each login to this server's TLS certificate, so an
+	// authentication captured elsewhere cannot be relayed here. It also needs
+	// gwim.ConfigureServer on the http.Server, below.
+	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(bindingMode))
 	sspiOpts = append(sspiOpts, gwim.WithSSPIErrorHandlers(minSSPIErrorHandlers))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
 	if err != nil {
@@ -129,9 +148,11 @@ func runMinServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM b
 		IdleTimeout:       2 * time.Minute,
 	}
 
-	// NTLM requires specific connection handling on Windows.
-	if useNTLM {
-		gwim.ConfigureNTLM(srv)
+	// Required: prepares the server for the SSPI middleware (per-connection
+	// IDs, and certificate capture for channel binding). Without it every
+	// authenticated request is refused.
+	if err := gwim.ConfigureServer(srv, sspiProvider); err != nil {
+		return fmt.Errorf("failed to configure server: %w", err)
 	}
 
 	log.Printf("Starting minimal secure server on https://%s", srv.Addr)

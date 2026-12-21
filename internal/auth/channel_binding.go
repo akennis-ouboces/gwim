@@ -165,7 +165,7 @@ func connChannelBindings(r *http.Request, mode ChannelBindingMode) ([]byte, erro
 		leaf = holder.Load()
 	}
 	if leaf == nil {
-		return nil, fmt.Errorf("channel binding is enabled but no TLS server certificate was recorded for this connection (is ConfigureChannelBinding applied to the server, and is the connection TLS?)")
+		return nil, fmt.Errorf("channel binding is enabled but no TLS server certificate was recorded for this connection (is the connection TLS?)")
 	}
 	return createChannelBindings(leaf)
 }

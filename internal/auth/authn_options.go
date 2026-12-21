@@ -12,7 +12,7 @@ type ServerAuthOptions struct {
 	// compared case-insensitively. Empty means any domain is accepted.
 	AllowedDomains []string
 	// ChannelBinding selects whether authentication is bound to the TLS
-	// channel. It needs ConfigureServerCertCapture on the http.Server.
+	// channel. It needs ConfigureServer, given this mode, on the http.Server.
 	ChannelBinding ChannelBindingMode
 }
 

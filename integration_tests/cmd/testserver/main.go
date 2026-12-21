@@ -49,8 +49,8 @@ func main() {
 		Handler: sspiProvider.Middleware(mux),
 	}
 
-	if *useNTLM {
-		gwim.ConfigureNTLM(server)
+	if err := gwim.ConfigureServer(server, sspiProvider); err != nil {
+		log.Fatalf("Failed to configure server: %v", err)
 	}
 
 	// Print actual address if port 0 was used

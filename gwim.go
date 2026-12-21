@@ -9,12 +9,11 @@ package gwim
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	iauth "github.com/akennis/gwim/internal/auth"
@@ -45,6 +44,11 @@ type AuthErrorHandlers = iauth.AuthErrorHandlers
 // hold - a bug in gwim, not a problem with the request. The request it was
 // raised on has been refused. Recognise it with errors.As and report it.
 type ContractViolation = contract.Violation
+
+// ErrServerNotConfigured is wrapped by the error
+// AuthErrorHandlers.OnServerNotConfigured receives: the request arrived on an
+// http.Server that ConfigureServer was not applied to, and was refused.
+var ErrServerNotConfigured = iauth.ErrServerNotConfigured
 
 // --- Context helpers ---
 
@@ -276,7 +280,7 @@ const (
 // authentication captured on some other connection and relayed to this server
 // carries the wrong proof and is refused.
 //
-// It needs ConfigureChannelBinding applied to the http.Server, and TLS that
+// It needs ConfigureServer applied to the http.Server, and TLS that
 // terminates in this process - behind a TLS-terminating proxy the client is
 // bound to the proxy's certificate, not this server's. With binding on, a
 // request for which the certificate is not known is refused, never
@@ -298,7 +302,10 @@ func WithChannelBinding(mode ChannelBindingMode) SSPIOption {
 type SSPIProvider struct {
 	creds      *sspi.Credentials
 	useNTLM    bool
-	middleware func(http.Handler) http.Handler
+	// channelBinding is the mode the middleware enforces, which
+	// ConfigureServer must prepare the server for.
+	channelBinding ChannelBindingMode
+	middleware     func(http.Handler) http.Handler
 }
 
 // NewSSPIProvider acquires the required Windows SSPI credentials and returns
@@ -329,7 +336,7 @@ func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 		mw = iauth.KerberosAuthn(serverCreds, cfg.errHandlers, srvOpts)
 	}
 
-	return &SSPIProvider{creds: serverCreds, useNTLM: cfg.useNTLM, middleware: mw}, nil
+	return &SSPIProvider{creds: serverCreds, useNTLM: cfg.useNTLM, channelBinding: cfg.channelBinding, middleware: mw}, nil
 }
 
 // Close releases the Windows SSPI credentials held by this provider.
@@ -934,41 +941,34 @@ func GetCertificateFuncExact(certSubject string, store CertStore, refreshThresho
 
 // --- Server configuration ---
 
-// ConfigureChannelBinding prepares server for WithChannelBinding: it records,
-// for every TLS connection, the certificate the server presented, which the
-// SSPI middleware needs to check the client's channel binding.
+// ConfigureServer prepares server to carry the authentication middleware of
+// p. It is required: every server that serves an SSPIProvider's middleware
+// must be passed to ConfigureServer, after server.TLSConfig is set and
+// before the server starts. A request that arrives on a server ConfigureServer
+// did not prepare is refused on every path, the first challenge included,
+// through AuthErrorHandlers.OnServerNotConfigured with an error wrapping
+// ErrServerNotConfigured.
 //
-// Call it after server.TLSConfig is set and before the server starts. The
-// TLSConfig must use GetCertificate or exactly one entry in Certificates;
-// GetConfigForClient is not supported. It wraps TLSConfig.GetCertificate and
-// server.ConnContext (preserving any already set), and switches TLS session
-// resumption off on that config, because a resumed handshake presents no
-// certificate to record. Every new connection therefore does a full handshake.
-func ConfigureChannelBinding(server *http.Server) error {
-	return iauth.ConfigureServerCertCapture(server)
-}
-
-// ConfigureNTLM sets the ConnContext on server so that each connection is
-// assigned a unique ID. This ID is required by the NTLM handler to correlate
-// the two-round token exchange across separate HTTP requests on the same
-// keep-alive connection. Required for NTLM. With Kerberos it lets a
-// Negotiate handshake that SSPI does not finish in one leg continue on the
-// connection; without it such a handshake is refused. Most Kerberos
-// handshakes finish in one leg.
+// It gives every connection a unique ID. NTLM needs it on every login, to
+// tie its two legs to the connection they began on; Kerberos needs it when
+// SSPI does not finish a Negotiate exchange in one leg. Without it a client
+// would fail only intermittently, which is why it is not left optional.
 //
-// The NTLM middleware only accepts tokens over HTTP/1.x. HTTP/2 can stay
-// enabled on the server: the challenge is still sent over it, and browsers
-// respond by repeating the request over HTTP/1.1.
-func ConfigureNTLM(server *http.Server) {
-	if server == nil {
-		panic("gwim: ConfigureNTLM called with a nil *http.Server")
+// When p was created WithChannelBinding in a mode other than
+// ChannelBindingOff, ConfigureServer also records, for every TLS connection,
+// the certificate the server presented, which channel binding is checked
+// against. The TLSConfig must then use GetCertificate or exactly one entry in
+// Certificates; GetConfigForClient is not supported. TLSConfig.GetCertificate
+// is wrapped, and TLS session resumption is switched off on that config,
+// because a resumed handshake presents no certificate to record: every new
+// connection does a full handshake.
+//
+// server.ConnContext is wrapped, so any callback already set keeps working.
+// If one server carries the middleware of several providers, pass the one
+// with channel binding on, if any.
+func ConfigureServer(server *http.Server, p *SSPIProvider) error {
+	if p == nil || p.middleware == nil {
+		return errors.New("gwim: ConfigureServer needs an SSPIProvider created with NewSSPIProvider")
 	}
-	connID := uint64(0)
-	existing := server.ConnContext
-	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
-		if existing != nil {
-			ctx = existing(ctx, c)
-		}
-		return context.WithValue(ctx, iauth.ContextKeyConnID, atomic.AddUint64(&connID, 1))
-	}
+	return iauth.ConfigureServer(server, p.channelBinding)
 }

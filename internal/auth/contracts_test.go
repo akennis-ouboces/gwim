@@ -145,7 +145,7 @@ func TestKerberosAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 	for _, principal := range []string{`CORP\`, "@CORP.EXAMPLE.COM"} {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: principal}, authDone: true}
 		mw := kerberosAuthn(nil, kp, cache.New(time.Minute, time.Minute), kerberosPackage, identityErrorTeapot, ServerAuthOptions{})
-		req := httptest.NewRequest("GET", "/", nil)
+		req := onConn(httptest.NewRequest("GET", "/", nil), 1)
 		req.Header.Set(authorization, negotiateHeader("token"))
 		rr := httptest.NewRecorder()
 		mw(mustNotReach(t)).ServeHTTP(rr, req)
@@ -158,7 +158,7 @@ func TestKerberosAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 func TestNtlmAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 	np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: `CORP\`, updateErrs: []error{sspi.SEC_E_OK}}}}
 	mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), identityErrorTeapot, ServerAuthOptions{})
-	req := httptest.NewRequest("GET", "/", nil)
+	req := onConn(httptest.NewRequest("GET", "/", nil), 1)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
 	rr := httptest.NewRecorder()
 	mw(mustNotReach(t)).ServeHTTP(rr, req)

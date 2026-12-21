@@ -4,7 +4,11 @@
 
 package auth
 
-import "net/http"
+import (
+	"log"
+	"net/http"
+	"sync"
+)
 
 // AuthErrorHandler is a function that handles an authentication error.
 type AuthErrorHandler func(w http.ResponseWriter, r *http.Request, err error)
@@ -37,6 +41,12 @@ type AuthErrorHandlers struct {
 	// problem with the request. The request is refused and never reaches the
 	// next handler; err is a *contract.Violation that says which check failed.
 	OnInternalError AuthErrorHandler
+	// OnServerNotConfigured is called for every request that reaches the
+	// authentication middleware on an http.Server that gwim.ConfigureServer
+	// was not applied to. That is a mistake in the program, not in the
+	// request: the request is refused and err wraps ErrServerNotConfigured.
+	// The default logs the problem once and answers 500.
+	OnServerNotConfigured AuthErrorHandler
 }
 
 // DefaultAuthErrorHandlers returns the default authentication options with hardcoded behaviors.
@@ -69,8 +79,18 @@ func DefaultAuthErrorHandlers() AuthErrorHandlers {
 		OnInternalError: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		},
+		OnServerNotConfigured: func(w http.ResponseWriter, r *http.Request, err error) {
+			notConfiguredOnce.Do(func() {
+				log.Printf("%v; every authenticated request will be refused until gwim.ConfigureServer is called on the http.Server before it starts", err)
+			})
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		},
 	}
 }
+
+// notConfiguredOnce keeps the default OnServerNotConfigured from logging the
+// same configuration mistake for every request.
+var notConfiguredOnce sync.Once
 
 // ApplyGeneralError applies the OnGeneralError handler to any unset specific handlers.
 func (o *AuthErrorHandlers) ApplyGeneralError() {
@@ -103,6 +123,9 @@ func (o *AuthErrorHandlers) ApplyGeneralError() {
 	}
 	if o.OnInternalError == nil {
 		o.OnInternalError = o.OnGeneralError
+	}
+	if o.OnServerNotConfigured == nil {
+		o.OnServerNotConfigured = o.OnGeneralError
 	}
 }
 
@@ -178,4 +201,13 @@ func (o AuthErrorHandlers) GetOnInternalError() AuthErrorHandler {
 		return o.OnInternalError
 	}
 	return defaultHandlers.OnInternalError
+}
+
+// GetOnServerNotConfigured returns the OnServerNotConfigured handler or the
+// default.
+func (o AuthErrorHandlers) GetOnServerNotConfigured() AuthErrorHandler {
+	if o.OnServerNotConfigured != nil {
+		return o.OnServerNotConfigured
+	}
+	return defaultHandlers.OnServerNotConfigured
 }

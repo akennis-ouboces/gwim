@@ -338,7 +338,7 @@ func runServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM bool
 	}
 	// Channel binding ties each login to this server's TLS certificate, so an
 	// authentication captured elsewhere cannot be relayed here. It also needs
-	// gwim.ConfigureChannelBinding on the http.Server, below.
+	// gwim.ConfigureServer on the http.Server, below.
 	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(bindingMode))
 	sspiOpts = append(sspiOpts, gwim.WithSSPIErrorHandlers(secSSPIErrorHandlers))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
@@ -406,16 +406,11 @@ func runServer(serverAddr, certSubject string, certFromCurrentUser, useNTLM bool
 		IdleTimeout:       2 * time.Minute,
 	}
 
-	if useNTLM {
-		gwim.ConfigureNTLM(srv)
-	}
-
-	// Record which certificate each TLS connection presented; the SSPI
-	// middleware checks the client's channel binding against it.
-	if bindingMode != gwim.ChannelBindingOff {
-		if err := gwim.ConfigureChannelBinding(srv); err != nil {
-			return fmt.Errorf("failed to configure channel binding: %w", err)
-		}
+	// Required: prepares the server for the SSPI middleware (per-connection
+	// IDs, and certificate capture for channel binding). Without it every
+	// authenticated request is refused.
+	if err := gwim.ConfigureServer(srv, sspiProvider); err != nil {
+		return fmt.Errorf("failed to configure server: %w", err)
 	}
 
 	// --- Graceful Shutdown ---

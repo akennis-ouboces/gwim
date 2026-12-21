@@ -62,6 +62,12 @@ func main() {
         IdleTimeout:       2 * time.Minute,
     }
 
+    // Required: prepares the server for the middleware. Without it every
+    // authenticated request is refused.
+    if err := gwim.ConfigureServer(srv, sspiProvider); err != nil {
+        log.Fatal(err)
+    }
+
     // Windows authenticates the current domain user transparently —
     // no login prompt, no credentials to manage.
     log.Fatal(srv.ListenAndServeTLS("", ""))
@@ -144,7 +150,7 @@ router.Use(sspiProvider.Middleware)
 |---|---|
 | `WithNTLM()` | Use NTLM instead of Kerberos. Required for non-domain or localhost scenarios. |
 | `WithSSPIErrorHandlers(h AuthErrorHandlers)` | Override default error responses. |
-| `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. Off by default; needs `ConfigureChannelBinding`. See below. |
+| `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. Off by default. See below. |
 | `WithAllowedDomains(domains ...string)` | Only accept clients from the listed domains (case-insensitive); anyone else gets `403 Forbidden`. Kerberos reports the realm as a DNS name (`CORP.EXAMPLE.COM`) and NTLM reports the NetBIOS name (`CORP`), so list both forms. |
 
 > [!WARNING]
@@ -161,17 +167,25 @@ router.Use(sspiProvider.Middleware)
 > [!NOTE]
 > **Kerberos should be used in production** as it is significantly more secure. NTLM support is included only to facilitate local development where the developer is hitting the server from a browser on the same host (a scenario where Kerberos loopback authentication does not work). Without `WithNTLM` the middleware accepts Kerberos only: a Negotiate handshake that settles on NTLM is refused. A successful Kerberos response carries the server's mutual-authentication token in `WWW-Authenticate`, so clients can verify the server.
 
-#### `ConfigureNTLM`
+#### `ConfigureServer` (required)
 
 ```go
-gwim.ConfigureNTLM(server *http.Server)
+gwim.ConfigureServer(server *http.Server, p *SSPIProvider) error
 ```
 
-Configures the `http.Server` with the `ConnContext` callback required for NTLM connection tracking. NTLM is connection-oriented — each TCP connection carries its own authentication state. This function assigns a unique ID to every connection so the NTLM handler can correlate the two-step token exchange across requests on the same keep-alive connection. **Required when using NTLM.** With Kerberos it is optional: most Kerberos handshakes finish in one leg, but one that SSPI leaves unfinished is continued only on a server configured with `ConfigureNTLM` (and only over HTTP/1.1); without it, such a handshake is refused.
+**Every `http.Server` that serves an `SSPIProvider`'s middleware must be passed to `ConfigureServer`**, after `server.TLSConfig` is set and before the server starts. It is not optional, whichever protocol you use:
+
+- It gives every connection a unique ID. NTLM needs this on every login, to tie its two legs to the connection they began on. Kerberos needs it whenever SSPI does not finish a Negotiate exchange in one leg; most clients finish in one, so a server without it would work in testing and then fail for the occasional client.
+- When `p` was created with `WithChannelBinding` in a mode other than `ChannelBindingOff`, it also records the certificate each TLS connection presented (see below).
+- It wraps any existing `ConnContext`, so callbacks you set keep working.
+
+**Forgetting it is caught on the first request.** The middleware checks every request, before anything else, and refuses any that did not arrive on a server prepared by `ConfigureServer`, the very first challenge included. It calls `OnServerNotConfigured` with an error wrapping `gwim.ErrServerNotConfigured`. The default handler logs the mistake once and answers `500 Internal Server Error`. Nothing is authenticated until the server is fixed.
+
+If one server carries the middleware of several providers, pass the one with channel binding on, if any.
 
 **NTLM and HTTP/2:** NTLM tokens are only accepted over HTTP/1.x, because HTTP/2 multiplexes requests over one connection and a handshake cannot be tied to it. HTTP/2 can stay enabled on the server — the `WWW-Authenticate: NTLM` challenge is still sent over it, and browsers respond by repeating the request over HTTP/1.1. A client that sends an NTLM token over HTTP/2 gets an authentication failure (`OnAuthFailed`).
 
-#### `WithChannelBinding` and `ConfigureChannelBinding`
+#### `WithChannelBinding`
 
 ```go
 sspiProvider, err := gwim.NewSSPIProvider(
@@ -179,7 +193,7 @@ sspiProvider, err := gwim.NewSSPIProvider(
 )
 
 srv := &http.Server{Addr: addr, Handler: handler, TLSConfig: tlsConfig}
-if err := gwim.ConfigureChannelBinding(srv); err != nil {
+if err := gwim.ConfigureServer(srv, sspiProvider); err != nil {
     log.Fatal(err)
 }
 ```
@@ -192,17 +206,16 @@ Without channel binding, an attacker who can get a user's machine to authenticat
 | `ChannelBindingWhenSupported` | Rejects a wrong binding, and a missing binding from a client that supports channel binding. Still accepts clients that predate channel binding altogether. |
 | `ChannelBindingRequired` | Rejects every client that does not present the correct binding. |
 
-`ConfigureChannelBinding(server *http.Server) error` records which certificate each TLS connection presented. Call it after `server.TLSConfig` is set and before the server starts. It:
+With channel binding on, `ConfigureServer` also records which certificate each TLS connection presented. It then:
 
 - requires `TLSConfig.GetCertificate`, at most one entry in `TLSConfig.Certificates`, or both; `GetConfigForClient` is not supported;
 - moves certificate selection into `GetCertificate` (a static certificate is served from there and `Certificates` is emptied);
-- switches TLS session resumption off, since a resumed handshake presents no certificate to record — every new connection does a full handshake;
-- wraps any existing `ConnContext`, so it combines with `ConfigureNTLM` in either order.
+- switches TLS session resumption off, since a resumed handshake presents no certificate to record — every new connection does a full handshake.
 
 Things to know before turning it on:
 
 - **TLS must terminate in this process.** Behind a TLS-terminating proxy or load balancer the client is bound to the proxy's certificate and every login fails.
-- **It fails closed.** With a mode other than `ChannelBindingOff`, a request whose connection has no recorded certificate (plain HTTP, or `ConfigureChannelBinding` not called) is refused.
+- **It fails closed.** With a mode other than `ChannelBindingOff`, a request whose connection has no recorded certificate (plain HTTP) is refused with `OnAuthFailed`, and one on a server `ConfigureServer` prepared for a provider without channel binding is refused with `OnServerNotConfigured`.
 - **Clients must send the binding.** Browsers on Windows do. A program that authenticates through SSPI without supplying one is refused in *both* modes, because Windows marks its tokens as coming from a binding-capable client. This package's own `NewNegotiateTransport` sends it, as long as its base transport is an `*http.Transport` (see [channel binding on the client](#authenticated-http-client-channel-binding)).
 - **Verification status.** NTLM enforcement is covered by an automated test against real SSPI over real TLS. The Kerberos path uses the same mechanism but has not been exercised against a domain controller; test it in your environment before relying on it.
 
@@ -422,6 +435,7 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 | `OnLdapConnectionError` | A connection to the LDAP server cannot be established |
 | `OnLdapLookupError` | An error occurs during an LDAP search or lookup |
 | `OnInternalError` | The middleware caught itself breaking one of its own internal invariants — a bug in `gwim`, not in the request. `err` is a `*gwim.ContractViolation` naming the check (default: `500 Internal Server Error`) |
+| `OnServerNotConfigured` | The request arrived on an `http.Server` that `ConfigureServer` was not applied to — a mistake in the program, not the request. `err` wraps `gwim.ErrServerNotConfigured` (default: logs once, `500 Internal Server Error`) |
 | `OnGeneralError` | Catch-all: fills in for any of the above handlers that is not explicitly set |
 
 If no options are provided, sensible defaults are used (plain-text HTTP error responses).
@@ -452,7 +466,7 @@ handler = http.NewCrossOriginProtection().Handler(handler) // Go 1.25+
 
 ### Relayed logins
 
-An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. `WithChannelBinding` with `ConfigureChannelBinding` stops this by tying each login to your TLS certificate; it is off by default. NTLM is the more exposed of the two protocols and is intended here for local development only.
+An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. `WithChannelBinding` stops this by tying each login to your TLS certificate; it is off by default. NTLM is the more exposed of the two protocols and is intended here for local development only.
 
 ### Outbound credentials
 
@@ -474,7 +488,7 @@ The `err` passed to an `AuthErrorHandler` can contain directory details such as 
 
 `gwim` states its correctness conditions in code, in the design-by-contract style: the preconditions each function demands, the postconditions it promises, and the invariants its state keeps. They live in `internal/contract`.
 
-- **Misuse of the public API is an ordinary error** wherever the function can return one — a nil option, an unknown `ChannelBindingMode` or `CertStore`, a negative LDAP connection TTL, a bad certificate refresh interval. Where it cannot, such as `ConfigureNTLM(nil)` or a context helper given a nil `*http.Request`, it panics with a `gwim:` message at the call, the way `net/http` treats a nil handler.
+- **Misuse of the public API is an ordinary error** wherever the function can return one — a nil option, an unknown `ChannelBindingMode` or `CertStore`, a negative LDAP connection TTL, a bad certificate refresh interval. Where it cannot, such as a context helper given a nil `*http.Request`, it panics with a `gwim:` message at the call, the way `net/http` treats a nil handler.
 - **Input from outside** — client tokens, what SSPI and the directory report — is validated with ordinary errors, never with contracts.
 - **Internal contracts are always on.** They are nil, length and flag checks, far cheaper than the SSPI and LDAP calls around them. A failed one is a bug in `gwim`, and it **fails closed**: the middleware answers with `OnInternalError` and the request never reaches your handler; a background certificate refresh is abandoned and the cached certificate stays in service; `LDAPProvider.Groups` returns an error wrapping `ErrLDAPLookup`; an outbound `RoundTrip` returns an error. A contract violation never crashes your process, and a panic in your own handler is never caught by `gwim`.
 - **Every authenticated request is checked on the way out** of the SSPI middleware: it must carry a non-empty, normalised username and a lower-cased domain that the allow-list admits. Each of these is checked on the way in as well; the postcondition is the backstop.
@@ -522,6 +536,10 @@ Kerberos tests require the test server and the test runner to be on **separate m
     ```powershell
     go test -tags=integration -v ./integration_tests -server-url http://<machine-a-hostname>:8080 -auth-mode kerberos
     ```
+
+### Multi-leg Kerberos from Linux
+
+`integration_tests/krb5multileg` drives a gwim server through a Kerberos login that takes two or three HTTP round trips, from a Linux client. It is a separate Go module, so its Kerberos library (`gokrb5`) is a development-only dependency that `gwim` itself never requires. See [its README](integration_tests/krb5multileg/README.md).
 
 ## Code Coverage
 

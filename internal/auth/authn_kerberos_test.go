@@ -184,7 +184,7 @@ func TestKerberosAuthn(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			})
 
-			req := httptest.NewRequest("GET", "http://example.com/foo", nil)
+			req := onConn(httptest.NewRequest("GET", "http://example.com/foo", nil), 1)
 			if tt.setupContext != nil {
 				req = tt.setupContext(req)
 			}
@@ -221,7 +221,7 @@ func TestKerberosAuthn_CustomHandlers(t *testing.T) {
 
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
 		handler := testKerberosAuthn(nil, opts, ServerAuthOptions{})
-		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
+		req := onConn(httptest.NewRequest("GET", "http://example.com/foo", nil), 1)
 		rr := httptest.NewRecorder()
 
 		handler(nil).ServeHTTP(rr, req)
@@ -242,7 +242,7 @@ func TestKerberosAuthn_CustomHandlers(t *testing.T) {
 		optsWithSpecific.ApplyGeneralError()
 
 		handler := testKerberosAuthn(nil, optsWithSpecific, ServerAuthOptions{})
-		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
+		req := onConn(httptest.NewRequest("GET", "http://example.com/foo", nil), 1)
 		req.Header.Set(authorization, "Negotiate invalid-base64-!!!")
 		rr := httptest.NewRecorder()
 

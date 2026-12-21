@@ -183,8 +183,10 @@ func KerberosAuthn(serverCreds *sspi.Credentials, opts AuthErrorHandlers, srvOpt
 // leg - the usual Kerberos case - needs nothing more. One that SSPI leaves
 // incomplete gets its continuation token back in a 401 challenge, and the
 // context is kept, keyed by connection ID, for the client's next token on
-// the same connection. That needs the connection IDs ConfigureNTLM assigns
-// and HTTP/1.x, as NTLM does; without them a multi-leg handshake is refused.
+// the same connection. That needs HTTP/1.x, as NTLM does; over HTTP/2 a
+// multi-leg handshake is refused. Every request must arrive on a server
+// prepared by ConfigureServer, which assigns the connection IDs; any other
+// request is refused through OnServerNotConfigured.
 //
 // wantPackage is the package the completed context must have used; anything
 // else is refused. Only tests pass something other than kerberosPackage.
@@ -199,6 +201,15 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 	// request to hand on, carrying the identity, or nil when it has answered
 	// the request itself.
 	authenticate := func(w http.ResponseWriter, r *http.Request) *http.Request {
+		// Before anything else, even a restored identity: a server that
+		// ConfigureServer did not prepare is refused on every request, so
+		// the mistake shows on the first one rather than only for the
+		// occasional client that needs a second leg.
+		connID, ok := requireServerConnection(w, r, errHndlrs, srvOpts.ChannelBinding)
+		if !ok {
+			return nil
+		}
+
 		// A restored identity skips authentication only when it is whole:
 		// a username without the domain it came from cannot be told apart
 		// from a same-named account of another domain, so it is
@@ -240,8 +251,8 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 		// A continuation is only ever looked up on the connection that
 		// received the challenge, and only over HTTP/1.x, where a
 		// connection carries one request at a time.
-		connID, _ := r.Context().Value(ContextKeyConnID).(uint64)
-		trackable := connID != 0 && r.ProtoMajor == 1
+		contract.Invariant(connID != 0, "negotiate handshake on a connection without an ID")
+		trackable := r.ProtoMajor == 1
 		var sessID string
 		var sess *kerberosSession
 		if trackable {
@@ -288,7 +299,7 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 		if !authDone {
 			if !trackable || len(outToken) == 0 {
 				end()
-				errHndlrs.GetOnAuthFailed()(w, r, errors.New("negotiate handshake needs another leg, which requires HTTP/1.1 and the connection IDs ConfigureNTLM assigns"))
+				errHndlrs.GetOnAuthFailed()(w, r, errors.New("negotiate handshake needs another leg, which requires HTTP/1.1"))
 				return nil
 			}
 			contract.Invariant(sessID != "", "a trackable handshake has no session ID")

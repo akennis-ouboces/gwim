@@ -166,7 +166,9 @@ func TestNtlmAuthn(t *testing.T) {
 					{updateErrs: []error{sspi.SEC_I_CONTINUE_NEEDED}},
 				},
 			},
-			expectedStatus: http.StatusUnauthorized,
+			// Refused before SSPI: the server was not prepared by
+			// ConfigureServer.
+			expectedStatus: http.StatusInternalServerError,
 			connID:         0,
 		},
 	}
@@ -187,9 +189,8 @@ func TestNtlmAuthn(t *testing.T) {
 			if tt.setupContext != nil {
 				req = tt.setupContext(req)
 			}
-			if tt.connID != 0 {
-				ctx := context.WithValue(req.Context(), ContextKeyConnID, tt.connID)
-				req = req.WithContext(ctx)
+			if tt.connID != 0 || tt.name != "MissingConnID" {
+				req = onConn(req, max(tt.connID, 1))
 			}
 			if tt.authHeader != "" {
 				req.Header.Set(authorization, tt.authHeader)
@@ -236,7 +237,7 @@ func TestNtlmAuthn_CustomHandlers(t *testing.T) {
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
 		authCache := cache.New(1*time.Minute, 2*time.Minute)
 		handler := ntlmAuthn(nil, nil, authCache, opts, ServerAuthOptions{})
-		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
+		req := onConn(httptest.NewRequest("GET", "http://example.com/foo", nil), 1)
 		rr := httptest.NewRecorder()
 
 		handler(nil).ServeHTTP(rr, req)

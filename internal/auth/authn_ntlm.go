@@ -117,13 +117,9 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 	// is empty when channel binding is off.
 	step := func(clientToken, cbt []byte, connID uint64) (username string, token []byte, authDone bool, err error) {
 		var sess *ntlmSession
-		var authID string
-
-		if connID != 0 {
-			authID = fmt.Sprintf("N%d", connID)
-			if cached, found := authCache.Get(authID); found {
-				sess, _ = cached.(*ntlmSession)
-			}
+		authID := fmt.Sprintf("N%d", connID)
+		if cached, found := authCache.Get(authID); found {
+			sess, _ = cached.(*ntlmSession)
 		}
 		if sess == nil {
 			sess = &ntlmSession{ctx: np.NewServerContext(serverCreds, acceptFlags)}
@@ -165,10 +161,6 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			return username, nil, true, nil
 		}
 
-		if authID == "" {
-			sess.release() // No ID to track the context under.
-			return "", nil, false, fmt.Errorf("missing connection ID for NTLM auth")
-		}
 		var challenge []byte
 		challenge, err = sspiToken(outputToken, n)
 		if err == nil && len(challenge) == 0 {
@@ -185,6 +177,9 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 	// handleNTLM is step with its contract checked.
 	handleNTLM := func(clientToken, cbt []byte, connID uint64) (string, []byte, bool, error) {
 		contract.Require(len(clientToken) > 0, "handleNTLM needs a client token")
+		// Connection 0 would be one cache slot shared by every unconfigured
+		// connection; the middleware refuses such requests before this.
+		contract.Require(connID != 0, "handleNTLM needs the connection's ID")
 		username, token, authDone, err := step(clientToken, cbt, connID)
 		// A finished handshake sends nothing back, and one still in progress
 		// always has a challenge to send.
@@ -198,6 +193,13 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 	// request to hand on, carrying the identity, or nil when it has answered
 	// the request itself.
 	authenticate := func(w http.ResponseWriter, r *http.Request) *http.Request {
+		// Before anything else, even a restored identity: a server that
+		// ConfigureServer did not prepare is refused on every request.
+		connID, ok := requireServerConnection(w, r, opts, srvOpts.ChannelBinding)
+		if !ok {
+			return nil
+		}
+
 		// A restored identity skips authentication only when it carries
 		// its domain too; see hasRestoredIdentity.
 		if hasRestoredIdentity(r) {
@@ -239,7 +241,6 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			return nil
 		}
 
-		connID, _ := r.Context().Value(ContextKeyConnID).(uint64)
 		authID := fmt.Sprintf("N%d", connID)
 
 		// Fail closed: with binding on, a request whose bindings cannot be

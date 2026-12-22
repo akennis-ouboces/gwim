@@ -341,16 +341,18 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 			return nil
 		}
 
-		// The final token proves the server's identity to the client
-		// (mutual authentication); send it with the response.
-		if len(outToken) > 0 {
-			w.Header().Set(wwwAuthenticate, negotiate+" "+base64.StdEncoding.EncodeToString(outToken))
-		}
-
 		ctx := context.WithValue(r.Context(), ContextKeyUsername, username)
 		ctx = context.WithValue(ctx, ContextKeyUserDomain, domain)
 		out := r.WithContext(ctx)
 		ensureAuthenticated(out, srvOpts)
+
+		// The final token proves the server's identity to the client
+		// (mutual authentication); send it with the response. Only now, after
+		// the postcondition check: a refused request must not carry an AP-REP
+		// telling the client its ticket was accepted.
+		if len(outToken) > 0 {
+			w.Header().Set(wwwAuthenticate, negotiate+" "+base64.StdEncoding.EncodeToString(outToken))
+		}
 		return out
 	}
 

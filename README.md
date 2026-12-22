@@ -438,7 +438,7 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 | `OnLdapLookupError` | An error occurs during an LDAP search or lookup |
 | `OnInternalError` | The middleware caught itself breaking one of its own internal invariants — a bug in `gwim`, not in the request. `err` is a `*gwim.ContractViolation` naming the check (default: `500 Internal Server Error`) |
 | `OnServerNotConfigured` | The request arrived on an `http.Server` that `ConfigureServer` was not applied to — a mistake in the program, not the request. `err` wraps `gwim.ErrServerNotConfigured` (default: logs once, `500 Internal Server Error`) |
-| `OnGeneralError` | Catch-all: fills in for any of the above handlers that is not explicitly set |
+| `OnGeneralError` | Catch-all: fills in for any of the above handlers that is not explicitly set, except `OnInternalError` and `OnServerNotConfigured`, whose errors carry internal diagnostics and keep their generic 500 defaults unless set explicitly |
 
 If no options are provided, sensible defaults are used (plain-text HTTP error responses).
 

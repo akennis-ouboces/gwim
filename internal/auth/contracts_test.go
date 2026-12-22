@@ -73,7 +73,9 @@ func TestGuardStep_DefaultHandlerIs500(t *testing.T) {
 	}
 }
 
-func TestGuardStep_OnGeneralErrorCoversInternalError(t *testing.T) {
+// OnGeneralError must not stand in for OnInternalError: a violation's message
+// names internal files and lines, which a catch-all might echo to the client.
+func TestGuardStep_OnGeneralErrorDoesNotCoverInternalError(t *testing.T) {
 	h := AuthErrorHandlers{OnGeneralError: func(w http.ResponseWriter, r *http.Request, err error) { w.WriteHeader(http.StatusTeapot) }}
 	h.ApplyGeneralError()
 	rr := httptest.NewRecorder()
@@ -81,8 +83,8 @@ func TestGuardStep_OnGeneralErrorCoversInternalError(t *testing.T) {
 		contract.Require(false, "x")
 		return nil
 	})
-	if rr.Code != http.StatusTeapot {
-		t.Errorf("status = %d, want OnGeneralError's", rr.Code)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want the default 500", rr.Code)
 	}
 }
 

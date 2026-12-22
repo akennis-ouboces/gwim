@@ -177,8 +177,9 @@ func TestMiddlewares_RefuseUnconfiguredServer(t *testing.T) {
 	}
 }
 
-// Without a specific handler the refusal falls back to OnGeneralError, and
-// with no handlers at all to the default 500.
+// Without a specific handler the refusal uses the default 500, even when
+// OnGeneralError is set: its error carries configuration details that a
+// catch-all might echo to the client.
 func TestOnServerNotConfigured_Fallbacks(t *testing.T) {
 	general := AuthErrorHandlers{OnGeneralError: func(w http.ResponseWriter, r *http.Request, err error) {
 		w.WriteHeader(http.StatusTeapot)
@@ -188,7 +189,7 @@ func TestOnServerNotConfigured_Fallbacks(t *testing.T) {
 		h    AuthErrorHandlers
 		want int
 	}{
-		"General": {general, http.StatusTeapot},
+		"General": {general, http.StatusInternalServerError},
 		"Default": {AuthErrorHandlers{}, http.StatusInternalServerError},
 	} {
 		t.Run(name, func(t *testing.T) {

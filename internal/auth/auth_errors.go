@@ -30,7 +30,9 @@ type AuthErrorHandlers struct {
 	// set and the directory does not know the authenticated user, has the
 	// account disabled, or finds it ambiguous.
 	OnUserNotFound AuthErrorHandler
-	// OnGeneralError is a catch-all handler for any error if the specific handler is not set.
+	// OnGeneralError is a catch-all for any request-error handler that is not
+	// set. It does not cover OnInternalError or OnServerNotConfigured, whose
+	// errors carry internal diagnostics; set those explicitly to override them.
 	OnGeneralError AuthErrorHandler
 	// OnLdapConnectionError is called when a connection to the LDAP server cannot be established.
 	OnLdapConnectionError AuthErrorHandler
@@ -121,12 +123,11 @@ func (o *AuthErrorHandlers) ApplyGeneralError() {
 	if o.OnLdapLookupError == nil {
 		o.OnLdapLookupError = o.OnGeneralError
 	}
-	if o.OnInternalError == nil {
-		o.OnInternalError = o.OnGeneralError
-	}
-	if o.OnServerNotConfigured == nil {
-		o.OnServerNotConfigured = o.OnGeneralError
-	}
+	// OnInternalError and OnServerNotConfigured are deliberately left alone:
+	// their errors carry internal diagnostics (file and line of a failed
+	// contract, configuration advice) that a catch-all written for client
+	// errors might echo back to the client. They keep their generic 500
+	// defaults unless set explicitly.
 }
 
 var defaultHandlers = DefaultAuthErrorHandlers()

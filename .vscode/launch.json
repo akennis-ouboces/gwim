@@ -67,7 +67,7 @@
                 "-allowed-domains",
                 "${input:allowed-domains}",
                 "-channel-binding",
-                "off",
+                "required",
                 "-use-ntlm=false",
             ]
         },

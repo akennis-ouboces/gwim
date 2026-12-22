@@ -36,7 +36,10 @@ type AuthErrorHandler = iauth.AuthErrorHandler
 // AuthErrorHandlers configures the error-handling behaviour of the
 // authentication middleware. Pass one to WithSSPIErrorHandlers or
 // WithLDAPErrorHandlers. Any field left nil falls back to the built-in
-// default for that category; set OnGeneralError as a single catch-all.
+// default for that category; set OnGeneralError as a single catch-all for
+// request errors. OnGeneralError does not stand in for OnInternalError or
+// OnServerNotConfigured: their errors carry internal diagnostics, so they keep
+// their generic 500 defaults unless set explicitly.
 type AuthErrorHandlers = iauth.AuthErrorHandlers
 
 // ContractViolation is the error AuthErrorHandlers.OnInternalError receives:

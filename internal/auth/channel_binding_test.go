@@ -165,19 +165,14 @@ func bindingServer(t *testing.T, cert tls.Certificate, useGetCertificate bool, c
 	} else {
 		srv.TLSConfig.Certificates = []tls.Certificate{cert}
 	}
+	// Without capture the server is prepared as for a provider with binding
+	// off, so a middleware that has it on finds the server misconfigured.
+	prepareFor := ChannelBindingOff
 	if capture {
-		if err := ConfigureServerCertCapture(srv); err != nil {
-			t.Fatal(err)
-		}
+		prepareFor = ChannelBindingRequired
 	}
-	// NTLM needs a per-connection ID, as gwim.ConfigureNTLM provides.
-	var connID atomic.Uint64
-	prev := srv.ConnContext
-	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
-		if prev != nil {
-			ctx = prev(ctx, c)
-		}
-		return context.WithValue(ctx, ContextKeyConnID, connID.Add(1))
+	if err := ConfigureServer(srv, prepareFor); err != nil {
+		t.Fatal(err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -251,7 +246,7 @@ func TestRequestChannelBindings(t *testing.T) {
 			h.Store(c)
 		}
 		r := httptest.NewRequest("GET", "/", nil)
-		return r.WithContext(context.WithValue(r.Context(), ContextKeyServerCert, h))
+		return onConn(r.WithContext(context.WithValue(r.Context(), ContextKeyServerCert, h)), 1)
 	}
 
 	if cbt, err := requestChannelBindings(httptest.NewRequest("GET", "/", nil), ChannelBindingOff); cbt != nil || err != nil {
@@ -281,7 +276,8 @@ func TestChannelBinding_FailsClosedWithoutCertificate(t *testing.T) {
 	t.Run("Kerberos", func(t *testing.T) {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: "alice@CORP"}, authDone: true}
 		mw := testKerberosAuthn(kp, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
-		req := httptest.NewRequest("GET", "/", nil)
+		// A configured connection that recorded no certificate: plain HTTP.
+		req := onUnboundConn(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set(authorization, "Negotiate "+token)
 		rr := httptest.NewRecorder()
 		mw(next).ServeHTTP(rr, req)
@@ -292,7 +288,7 @@ func TestChannelBinding_FailsClosedWithoutCertificate(t *testing.T) {
 	t.Run("NTLM", func(t *testing.T) {
 		np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}}}
 		mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
-		req := httptest.NewRequest("GET", "/", nil)
+		req := onUnboundConn(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set(authorization, "NTLM "+token)
 		rr := httptest.NewRecorder()
 		mw(next).ServeHTTP(rr, req)
@@ -313,7 +309,7 @@ func TestChannelBinding_PassedToProviders(t *testing.T) {
 		h.Store(leaf)
 		r := httptest.NewRequest("GET", "/", nil)
 		r.Header.Set(authorization, scheme+" "+token)
-		return r.WithContext(context.WithValue(r.Context(), ContextKeyServerCert, h))
+		return onConn(r.WithContext(context.WithValue(r.Context(), ContextKeyServerCert, h)), 1)
 	}
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 	base := uint32(sspi.ASC_REQ_CONNECTION | sspi.ASC_REQ_REPLAY_DETECT)
@@ -435,7 +431,7 @@ func TestChannelBinding_RealNTLMOverTLS(t *testing.T) {
 		{"Required_CorrectBinding", ChannelBindingRequired, true, serverCert.Leaf, true},
 		{"Required_WrongBinding", ChannelBindingRequired, true, otherCert.Leaf, false},
 		{"Required_NoBinding", ChannelBindingRequired, true, nil, false},
-		{"Required_ServerNotConfigured", ChannelBindingRequired, false, serverCert.Leaf, false},
+		{"Required_ServerPreparedWithoutBinding", ChannelBindingRequired, false, serverCert.Leaf, false},
 		{"WhenSupported_CorrectBinding", ChannelBindingWhenSupported, true, serverCert.Leaf, true},
 		{"WhenSupported_WrongBinding", ChannelBindingWhenSupported, true, otherCert.Leaf, false},
 		// The Windows NTLM client supports channel binding, so sending none is
@@ -451,8 +447,14 @@ func TestChannelBinding_RealNTLMOverTLS(t *testing.T) {
 				}
 				return
 			}
-			if status != http.StatusUnauthorized || user != "" {
-				t.Errorf("status = %d, user = %q; want 401 and no user", status, user)
+			// A server prepared without certificate capture is a
+			// configuration mistake (500); everything else is a refused login.
+			want := http.StatusUnauthorized
+			if !tt.capture {
+				want = http.StatusInternalServerError
+			}
+			if status != want || user != "" {
+				t.Errorf("status = %d, user = %q; want %d and no user", status, user, want)
 			}
 		})
 	}

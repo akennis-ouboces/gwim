@@ -4,7 +4,11 @@
 
 package auth
 
-import "net/http"
+import (
+	"log"
+	"net/http"
+	"sync"
+)
 
 // AuthErrorHandler is a function that handles an authentication error.
 type AuthErrorHandler func(w http.ResponseWriter, r *http.Request, err error)
@@ -26,12 +30,25 @@ type AuthErrorHandlers struct {
 	// set and the directory does not know the authenticated user, has the
 	// account disabled, or finds it ambiguous.
 	OnUserNotFound AuthErrorHandler
-	// OnGeneralError is a catch-all handler for any error if the specific handler is not set.
+	// OnGeneralError is a catch-all for any request-error handler that is not
+	// set. It does not cover OnInternalError or OnServerNotConfigured, whose
+	// errors carry internal diagnostics; set those explicitly to override them.
 	OnGeneralError AuthErrorHandler
 	// OnLdapConnectionError is called when a connection to the LDAP server cannot be established.
 	OnLdapConnectionError AuthErrorHandler
 	// OnLdapLookupError is called when an error occurs during an LDAP search or lookup.
 	OnLdapLookupError AuthErrorHandler
+	// OnInternalError is called when the middleware catches itself breaking
+	// one of its own internal invariants - a bug in this library, not a
+	// problem with the request. The request is refused and never reaches the
+	// next handler; err is a *contract.Violation that says which check failed.
+	OnInternalError AuthErrorHandler
+	// OnServerNotConfigured is called for every request that reaches the
+	// authentication middleware on an http.Server that gwim.ConfigureServer
+	// was not applied to. That is a mistake in the program, not in the
+	// request: the request is refused and err wraps ErrServerNotConfigured.
+	// The default logs the problem once and answers 500.
+	OnServerNotConfigured AuthErrorHandler
 }
 
 // DefaultAuthErrorHandlers returns the default authentication options with hardcoded behaviors.
@@ -61,8 +78,21 @@ func DefaultAuthErrorHandlers() AuthErrorHandlers {
 		OnLdapLookupError: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "LDAP group lookup problem, defaulting to not authorized", http.StatusInternalServerError)
 		},
+		OnInternalError: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		},
+		OnServerNotConfigured: func(w http.ResponseWriter, r *http.Request, err error) {
+			notConfiguredOnce.Do(func() {
+				log.Printf("%v; every authenticated request will be refused until gwim.ConfigureServer is called on the http.Server before it starts", err)
+			})
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		},
 	}
 }
+
+// notConfiguredOnce keeps the default OnServerNotConfigured from logging the
+// same configuration mistake for every request.
+var notConfiguredOnce sync.Once
 
 // ApplyGeneralError applies the OnGeneralError handler to any unset specific handlers.
 func (o *AuthErrorHandlers) ApplyGeneralError() {
@@ -93,6 +123,11 @@ func (o *AuthErrorHandlers) ApplyGeneralError() {
 	if o.OnLdapLookupError == nil {
 		o.OnLdapLookupError = o.OnGeneralError
 	}
+	// OnInternalError and OnServerNotConfigured are deliberately left alone:
+	// their errors carry internal diagnostics (file and line of a failed
+	// contract, configuration advice) that a catch-all written for client
+	// errors might echo back to the client. They keep their generic 500
+	// defaults unless set explicitly.
 }
 
 var defaultHandlers = DefaultAuthErrorHandlers()
@@ -159,4 +194,21 @@ func (o AuthErrorHandlers) GetOnLdapLookupError() AuthErrorHandler {
 		return o.OnLdapLookupError
 	}
 	return defaultHandlers.OnLdapLookupError
+}
+
+// GetOnInternalError returns the OnInternalError handler or the default.
+func (o AuthErrorHandlers) GetOnInternalError() AuthErrorHandler {
+	if o.OnInternalError != nil {
+		return o.OnInternalError
+	}
+	return defaultHandlers.OnInternalError
+}
+
+// GetOnServerNotConfigured returns the OnServerNotConfigured handler or the
+// default.
+func (o AuthErrorHandlers) GetOnServerNotConfigured() AuthErrorHandler {
+	if o.OnServerNotConfigured != nil {
+		return o.OnServerNotConfigured
+	}
+	return defaultHandlers.OnServerNotConfigured
 }

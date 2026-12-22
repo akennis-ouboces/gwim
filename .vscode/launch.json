@@ -2,6 +2,10 @@
     // Use IntelliSense to learn about possible attributes.
     // Hover to view descriptions of existing attributes.
     // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    //
+    // Every server configuration runs hardened: -allowed-domains (prompted)
+    // restricts logins to the listed domains, and -channel-binding required
+    // refuses any authentication not bound to this server's TLS certificate.
     "version": "0.2.0",
     "configurations": [
         {
@@ -16,6 +20,10 @@
                 "0.0.0.0:8443",
                 "-cert-subject",
                 "${input:cert-subject}",
+                "-allowed-domains",
+                "${input:allowed-domains}",
+                "-channel-binding",
+                "required",
                 "-use-ntlm=false",
             ]
         },
@@ -31,6 +39,10 @@
                 "localhost:8443",
                 "-cert-subject",
                 "${input:cert-subject}",
+                "-allowed-domains",
+                "${input:allowed-domains}",
+                "-channel-binding",
+                "required",
                 "-use-ntlm=true",
             ]
         },
@@ -52,6 +64,10 @@
                 "${input:root-ou}",
                 "-ldap-service-account-spn",
                 "${input:ldap-service-account-spn}",
+                "-allowed-domains",
+                "${input:allowed-domains}",
+                "-channel-binding",
+                "required",
                 "-use-ntlm=false",
             ]
         },
@@ -73,6 +89,10 @@
                 "${input:root-ou}",
                 "-ldap-service-account-spn",
                 "${input:ldap-service-account-spn}",
+                "-allowed-domains",
+                "${input:allowed-domains}",
+                "-channel-binding",
+                "required",
                 "-use-ntlm=false",
             ]
         },
@@ -94,6 +114,10 @@
                 "${input:root-ou}",
                 "-ldap-service-account-spn",
                 "${input:ldap-service-account-spn}",
+                "-allowed-domains",
+                "${input:allowed-domains}",
+                "-channel-binding",
+                "required",
                 "-use-ntlm=true",
             ]
         },
@@ -103,7 +127,7 @@
             "request": "launch",
             "mode": "auto",
             "console": "integratedTerminal",
-            "program": "${workspaceFolder}/examples/sec-win-server.go",
+            "program": "${workspaceFolder}/examples/sec-win-server/main.go",
             "args": [
                 "-server-addr",
                 "localhost:8443",
@@ -115,6 +139,10 @@
                 "${input:root-ou}",
                 "-ldap-service-account-spn",
                 "${input:ldap-service-account-spn}",
+                "-allowed-domains",
+                "${input:allowed-domains}",
+                "-channel-binding",
+                "required",
                 "-use-ntlm=true",
             ]
         },
@@ -123,7 +151,7 @@
         {
             "type": "promptString",
             "id": "cert-subject",
-            "description": "Complete or substring of certificate subject to match and use",
+            "description": "Certificate's full Common Name or one of its DNS names (exact match; run examples/list-certs to see them)",
         },
         {
             "type": "promptString",
@@ -139,6 +167,11 @@
             "type": "promptString",
             "id": "ldap-service-account-spn",
             "description": "SPN of the LDAP service account",
+        },
+        {
+            "type": "promptString",
+            "id": "allowed-domains",
+            "description": "Comma-separated domains users may log in from, both NetBIOS and DNS forms (e.g. CORP,corp.example.com); for a local account on localhost add the machine name. Empty accepts any trusted domain",
         }
     ]
 }

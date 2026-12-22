@@ -22,10 +22,7 @@ import (
 func ntlmRequest(connID uint64, token string) *http.Request {
 	req := httptest.NewRequest("GET", "/", nil)
 	req.Header.Set(authorization, "NTLM "+base64.StdEncoding.EncodeToString([]byte(token)))
-	if connID != 0 {
-		req = req.WithContext(context.WithValue(req.Context(), ContextKeyConnID, connID))
-	}
-	return req
+	return onConn(req, connID)
 }
 
 // Whatever way a handshake ends, its SSPI context is released exactly once.
@@ -43,7 +40,6 @@ func TestNtlmAuthn_ContextReleasedExactlyOnce(t *testing.T) {
 		{"FirstLegFails", &mockNtlmServerContext{updateErrs: []error{sspi.SEC_E_LOGON_DENIED}}, 7, 1, http.StatusUnauthorized},
 		{"SecondLegFails", &mockNtlmServerContext{updateErrs: []error{sspi.SEC_I_CONTINUE_NEEDED, sspi.SEC_E_LOGON_DENIED}}, 7, 2, http.StatusUnauthorized},
 		{"UsernameLookupFails", &mockNtlmServerContext{updateErrs: []error{sspi.SEC_I_CONTINUE_NEEDED, sspi.SEC_E_OK}}, 7, 2, http.StatusInternalServerError},
-		{"NoConnectionID", &mockNtlmServerContext{updateErrs: []error{sspi.SEC_I_CONTINUE_NEEDED}}, 0, 1, http.StatusUnauthorized},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -121,6 +117,9 @@ func (c *lockedNtlmContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
 		return sspi.SEC_E_LOGON_DENIED
 	}
 	c.next++
+	if c.results[c.next-1] == sspi.SEC_I_CONTINUE_NEEDED {
+		outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
+	}
 	return c.results[c.next-1]
 }
 
@@ -211,14 +210,14 @@ func TestNtlmAuthn_HTTP2(t *testing.T) {
 	})
 	t.Run("ChallengeStillSent", func(t *testing.T) {
 		rr := httptest.NewRecorder()
-		newHandler(&fixedNtlmProvider{}, unreachable).ServeHTTP(rr, asHTTP2(httptest.NewRequest("GET", "/", nil)))
+		newHandler(&fixedNtlmProvider{}, unreachable).ServeHTTP(rr, asHTTP2(onConn(httptest.NewRequest("GET", "/", nil), 3)))
 		if rr.Code != http.StatusUnauthorized || rr.Header().Get(wwwAuthenticate) != ntlmScheme {
 			t.Errorf("status = %d, %s = %q; want 401 and the NTLM challenge", rr.Code, wwwAuthenticate, rr.Header().Get(wwwAuthenticate))
 		}
 	})
 	t.Run("ResumedSessionUnaffected", func(t *testing.T) {
 		reached := false
-		req := asHTTP2(httptest.NewRequest("GET", "/", nil))
+		req := asHTTP2(onConn(httptest.NewRequest("GET", "/", nil), 3))
 		req = req.WithContext(withIdentity(req.Context(), "alice", "corp"))
 		rr := httptest.NewRecorder()
 		newHandler(&fixedNtlmProvider{}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true })).ServeHTTP(rr, req)

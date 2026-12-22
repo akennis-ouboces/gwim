@@ -5,7 +5,6 @@
 package auth
 
 import (
-	"context"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
@@ -59,14 +58,11 @@ func (p *scriptedKerberosProvider) NewServerContext(*sspi.Credentials, uint32) k
 }
 
 // negotiateRequest builds a request carrying token on connection connID, as
-// ConfigureNTLM's ConnContext would mark it.
+// ConfigureServer's ConnContext would mark it.
 func negotiateRequest(token string, connID uint64) *http.Request {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.Header.Set(authorization, negotiateSpc+base64.StdEncoding.EncodeToString([]byte(token)))
-	if connID != 0 {
-		r = r.WithContext(context.WithValue(r.Context(), ContextKeyConnID, connID))
-	}
-	return r
+	return onConn(r, connID)
 }
 
 // An incomplete handshake gets SSPI's continuation token back in the 401 and
@@ -120,7 +116,7 @@ func TestKerberosAuthn_MultiLegNeedsTrackedConnection(t *testing.T) {
 		name   string
 		connID uint64
 		http2  bool
-	}{{"NoConnID", 0, false}, {"HTTP2", 7, true}} {
+	}{{"HTTP2", 7, true}} {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := &scriptedKerberosContext{steps: []scriptedKerberosStep{{out: "challenge"}}}
 			mw := testKerberosAuthn(&scriptedKerberosProvider{ctx: sc}, DefaultAuthErrorHandlers(), ServerAuthOptions{})

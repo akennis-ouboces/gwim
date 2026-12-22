@@ -9,16 +9,16 @@ package gwim
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	iauth "github.com/akennis/gwim/internal/auth"
 	icert "github.com/akennis/gwim/internal/cert"
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/alexbrainman/sspi"
 )
 
@@ -36,8 +36,22 @@ type AuthErrorHandler = iauth.AuthErrorHandler
 // AuthErrorHandlers configures the error-handling behaviour of the
 // authentication middleware. Pass one to WithSSPIErrorHandlers or
 // WithLDAPErrorHandlers. Any field left nil falls back to the built-in
-// default for that category; set OnGeneralError as a single catch-all.
+// default for that category; set OnGeneralError as a single catch-all for
+// request errors. OnGeneralError does not stand in for OnInternalError or
+// OnServerNotConfigured: their errors carry internal diagnostics, so they keep
+// their generic 500 defaults unless set explicitly.
 type AuthErrorHandlers = iauth.AuthErrorHandlers
+
+// ContractViolation is the error AuthErrorHandlers.OnInternalError receives:
+// a precondition, postcondition or invariant of this library that did not
+// hold - a bug in gwim, not a problem with the request. The request it was
+// raised on has been refused. Recognise it with errors.As and report it.
+type ContractViolation = contract.Violation
+
+// ErrServerNotConfigured is wrapped by the error
+// AuthErrorHandlers.OnServerNotConfigured receives: the request arrived on an
+// http.Server that ConfigureServer was not applied to, and was refused.
+var ErrServerNotConfigured = iauth.ErrServerNotConfigured
 
 // --- Context helpers ---
 
@@ -49,6 +63,7 @@ type AuthErrorHandlers = iauth.AuthErrorHandlers
 // authenticate, check UserDomain too before treating the name as one of your
 // own accounts.
 func User(r *http.Request) (string, bool) {
+	requireRequest(r, "User")
 	username, ok := r.Context().Value(iauth.ContextKeyUsername).(string)
 	if !ok || username == "" {
 		return "", false
@@ -64,6 +79,7 @@ func User(r *http.Request) (string, bool) {
 // An empty username is stored as-is; User(r) will return ("", false) for it
 // since empty strings are treated as "no authenticated user."
 func SetUser(r *http.Request, username string) *http.Request {
+	requireRequest(r, "SetUser")
 	username = iauth.NormalizeUsername(username)
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUsername, username)
 	return r.WithContext(ctx)
@@ -74,6 +90,7 @@ func SetUser(r *http.Request, username string) *http.Request {
 // domain ("corp"). The second return value is false if none was recorded -
 // for instance when a session was resumed with SetUser alone.
 func UserDomain(r *http.Request) (string, bool) {
+	requireRequest(r, "UserDomain")
 	domain, ok := r.Context().Value(iauth.ContextKeyUserDomain).(string)
 	if !ok || domain == "" {
 		return "", false
@@ -87,6 +104,7 @@ func UserDomain(r *http.Request) (string, bool) {
 // middleware can still tell a user of your domain from a same-named user of
 // another one.
 func SetUserDomain(r *http.Request, domain string) *http.Request {
+	requireRequest(r, "SetUserDomain")
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserDomain, strings.ToLower(domain))
 	return r.WithContext(ctx)
 }
@@ -110,6 +128,7 @@ func SetIdentity(r *http.Request, username, domain string) *http.Request {
 // After the LDAP middleware runs, it returns ([]string{}, true) for users
 // with no group memberships, distinguishing "no groups" from "LDAP didn't run."
 func UserGroups(r *http.Request) ([]string, bool) {
+	requireRequest(r, "UserGroups")
 	groups, ok := r.Context().Value(iauth.ContextKeyUserGroups).([]string)
 	if !ok {
 		return nil, false
@@ -120,6 +139,7 @@ func UserGroups(r *http.Request) ([]string, bool) {
 // SetUserGroups injects group memberships into the request context.
 // Use this to resume a session with cached groups without re-running LDAP.
 func SetUserGroups(r *http.Request, groups []string) *http.Request {
+	requireRequest(r, "SetUserGroups")
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserGroups, groups)
 	return r.WithContext(ctx)
 }
@@ -131,6 +151,7 @@ func SetUserGroups(r *http.Request, groups []string) *http.Request {
 // is true even when the map is empty, so "middleware ran" stays distinct from
 // "the user has no such attribute."
 func UserAttributes(r *http.Request) (map[string][]string, bool) {
+	requireRequest(r, "UserAttributes")
 	attrs, ok := r.Context().Value(iauth.ContextKeyUserAttributes).(map[string][]string)
 	if !ok {
 		return nil, false
@@ -167,8 +188,30 @@ func UserMail(r *http.Request) (string, bool) {
 // them together with the groups from SetUserGroups so a resumed request never
 // carries one without the other.
 func SetUserAttributes(r *http.Request, attrs map[string][]string) *http.Request {
+	requireRequest(r, "SetUserAttributes")
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserAttributes, attrs)
 	return r.WithContext(ctx)
+}
+
+// requireRequest panics with a clear message when a context helper is handed
+// a nil request - a programming error, reported the way net/http reports a
+// nil handler, rather than as a nil dereference deep inside the helper.
+func requireRequest(r *http.Request, fn string) {
+	if r == nil {
+		panic("gwim: " + fn + " called with a nil *http.Request")
+	}
+}
+
+// applyOptions applies opts to cfg in order. A nil option is a programming
+// error that would otherwise panic on the call, so it is reported instead.
+func applyOptions[C any, O ~func(*C)](cfg *C, opts []O) error {
+	for i, o := range opts {
+		if o == nil {
+			return fmt.Errorf("gwim: option %d of %d is nil", i+1, len(opts))
+		}
+		o(cfg)
+	}
+	return nil
 }
 
 // --- SSPI Provider ---
@@ -240,7 +283,7 @@ const (
 // authentication captured on some other connection and relayed to this server
 // carries the wrong proof and is refused.
 //
-// It needs ConfigureChannelBinding applied to the http.Server, and TLS that
+// It needs ConfigureServer applied to the http.Server, and TLS that
 // terminates in this process - behind a TLS-terminating proxy the client is
 // bound to the proxy's certificate, not this server's. With binding on, a
 // request for which the certificate is not known is refused, never
@@ -262,7 +305,10 @@ func WithChannelBinding(mode ChannelBindingMode) SSPIOption {
 type SSPIProvider struct {
 	creds      *sspi.Credentials
 	useNTLM    bool
-	middleware func(http.Handler) http.Handler
+	// channelBinding is the mode the middleware enforces, which
+	// ConfigureServer must prepare the server for.
+	channelBinding ChannelBindingMode
+	middleware     func(http.Handler) http.Handler
 }
 
 // NewSSPIProvider acquires the required Windows SSPI credentials and returns
@@ -271,8 +317,14 @@ type SSPIProvider struct {
 // surfaced at startup rather than on the first request.
 func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 	cfg := &sspiConfig{}
-	for _, o := range opts {
-		o(cfg)
+	if err := applyOptions(cfg, opts); err != nil {
+		return nil, err
+	}
+	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding}
+	// Checked before acquiring credentials, so this error path has nothing
+	// to release.
+	if err := srvOpts.Validate(); err != nil {
+		return nil, err
 	}
 
 	serverCreds, err := sspi.AcquireCredentials("", "Negotiate", sspi.SECPKG_CRED_INBOUND, nil)
@@ -281,14 +333,13 @@ func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 	}
 
 	var mw func(http.Handler) http.Handler
-	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding}
 	if cfg.useNTLM {
 		mw = iauth.NtlmAuthn(serverCreds, cfg.errHandlers, srvOpts)
 	} else {
 		mw = iauth.KerberosAuthn(serverCreds, cfg.errHandlers, srvOpts)
 	}
 
-	return &SSPIProvider{creds: serverCreds, useNTLM: cfg.useNTLM, middleware: mw}, nil
+	return &SSPIProvider{creds: serverCreds, useNTLM: cfg.useNTLM, channelBinding: cfg.channelBinding, middleware: mw}, nil
 }
 
 // Close releases the Windows SSPI credentials held by this provider.
@@ -306,6 +357,12 @@ func (p *SSPIProvider) Close() error {
 //	router.Use(sspiProvider.Middleware)
 //	handler := sspiProvider.Middleware(myHandler)
 func (p *SSPIProvider) Middleware(next http.Handler) http.Handler {
+	if p == nil || p.middleware == nil {
+		panic("gwim: SSPIProvider must be created with NewSSPIProvider")
+	}
+	if next == nil {
+		panic("gwim: SSPIProvider.Middleware called with a nil handler")
+	}
 	return p.middleware(next)
 }
 
@@ -488,6 +545,9 @@ type LDAPProvider struct {
 // Call this on server shutdown after the HTTP server has stopped accepting
 // new requests.
 func (p *LDAPProvider) Close() error {
+	if p == nil || p.lookup == nil {
+		return nil
+	}
 	return p.lookup.Close()
 }
 
@@ -499,8 +559,8 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 		ttl:        DefaultLdapTTL,
 		maxLookups: DefaultLdapMaxConcurrentLookups,
 	}
-	for _, o := range opts {
-		o(cfg)
+	if err := applyOptions(cfg, opts); err != nil {
+		return nil, err
 	}
 
 	if cfg.address == "" {
@@ -511,6 +571,15 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 	}
 	if cfg.spn == "" {
 		return nil, fmt.Errorf("gwim: LDAP service account SPN is required (use WithLDAPServiceAccountSPN)")
+	}
+	if cfg.ttl < 0 {
+		return nil, fmt.Errorf("gwim: LDAP connection TTL must not be negative, got %v (zero disables it)", cfg.ttl)
+	}
+	// WithLDAPTimeout replaces a value that is not positive with the default,
+	// so this guards the defaults themselves: the concurrency cap depends on
+	// every operation ending.
+	if cfg.timeout <= 0 {
+		return nil, fmt.Errorf("gwim: LDAP timeout must be positive, got %v", cfg.timeout)
 	}
 
 	ldapServerInfo := iauth.LdapServerInfo{
@@ -538,6 +607,12 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 //	router.Use(ldapProvider.Middleware)
 //	handler := ldapProvider.Middleware(myHandler)
 func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
+	if p == nil || p.lookup == nil {
+		panic("gwim: LDAPProvider must be created with NewLDAPProvider")
+	}
+	if next == nil {
+		panic("gwim: LDAPProvider.Middleware called with a nil handler")
+	}
 	return p.lookup.Middleware(next)
 }
 
@@ -568,6 +643,12 @@ func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
 // connection, or issuing another batch of group searches — so a burst of
 // abandoned calls does not pile unbounded connections onto the directory.
 func (p *LDAPProvider) Groups(ctx context.Context, username string) ([]string, error) {
+	if p == nil || p.lookup == nil {
+		return nil, fmt.Errorf("%w: LDAPProvider must be created with NewLDAPProvider", ErrLDAPConnection)
+	}
+	if ctx == nil {
+		return nil, fmt.Errorf("gwim: LDAPProvider.Groups called with a nil context")
+	}
 	return p.lookup.Groups(ctx, username)
 }
 
@@ -723,7 +804,10 @@ func ntlmCompatibleTransport() *http.Transport {
 // *bytes.Reader, *bytes.Buffer or *strings.Reader so that the body can be
 // replayed if the server requires more than one negotiation leg.
 func NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.RoundTripper, io.Closer, error) {
-	cfg := applyClientTransportOptions(opts)
+	cfg := &clientTransportConfig{}
+	if err := applyOptions(cfg, opts); err != nil {
+		return nil, nil, err
+	}
 
 	if cfg.base == nil && cfg.ntlmFallback {
 		cfg.base = ntlmCompatibleTransport()
@@ -739,14 +823,6 @@ func NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.Roun
 		return nil, nil, err
 	}
 	return transport, transport, nil
-}
-
-func applyClientTransportOptions(opts []ClientTransportOption) *clientTransportConfig {
-	cfg := &clientTransportConfig{}
-	for _, o := range opts {
-		o(cfg)
-	}
-	return cfg
 }
 
 // --- TLS certificate helpers ---
@@ -868,38 +944,34 @@ func GetCertificateFuncExact(certSubject string, store CertStore, refreshThresho
 
 // --- Server configuration ---
 
-// ConfigureChannelBinding prepares server for WithChannelBinding: it records,
-// for every TLS connection, the certificate the server presented, which the
-// SSPI middleware needs to check the client's channel binding.
+// ConfigureServer prepares server to carry the authentication middleware of
+// p. It is required: every server that serves an SSPIProvider's middleware
+// must be passed to ConfigureServer, after server.TLSConfig is set and
+// before the server starts. A request that arrives on a server ConfigureServer
+// did not prepare is refused on every path, the first challenge included,
+// through AuthErrorHandlers.OnServerNotConfigured with an error wrapping
+// ErrServerNotConfigured.
 //
-// Call it after server.TLSConfig is set and before the server starts. The
-// TLSConfig must use GetCertificate or exactly one entry in Certificates;
-// GetConfigForClient is not supported. It wraps TLSConfig.GetCertificate and
-// server.ConnContext (preserving any already set), and switches TLS session
-// resumption off on that config, because a resumed handshake presents no
-// certificate to record. Every new connection therefore does a full handshake.
-func ConfigureChannelBinding(server *http.Server) error {
-	return iauth.ConfigureServerCertCapture(server)
-}
-
-// ConfigureNTLM sets the ConnContext on server so that each connection is
-// assigned a unique ID. This ID is required by the NTLM handler to correlate
-// the two-round token exchange across separate HTTP requests on the same
-// keep-alive connection. Required for NTLM. With Kerberos it lets a
-// Negotiate handshake that SSPI does not finish in one leg continue on the
-// connection; without it such a handshake is refused. Most Kerberos
-// handshakes finish in one leg.
+// It gives every connection a unique ID. NTLM needs it on every login, to
+// tie its two legs to the connection they began on; Kerberos needs it when
+// SSPI does not finish a Negotiate exchange in one leg. Without it a client
+// would fail only intermittently, which is why it is not left optional.
 //
-// The NTLM middleware only accepts tokens over HTTP/1.x. HTTP/2 can stay
-// enabled on the server: the challenge is still sent over it, and browsers
-// respond by repeating the request over HTTP/1.1.
-func ConfigureNTLM(server *http.Server) {
-	connID := uint64(0)
-	existing := server.ConnContext
-	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
-		if existing != nil {
-			ctx = existing(ctx, c)
-		}
-		return context.WithValue(ctx, iauth.ContextKeyConnID, atomic.AddUint64(&connID, 1))
+// When p was created WithChannelBinding in a mode other than
+// ChannelBindingOff, ConfigureServer also records, for every TLS connection,
+// the certificate the server presented, which channel binding is checked
+// against. The TLSConfig must then use GetCertificate or exactly one entry in
+// Certificates; GetConfigForClient is not supported. TLSConfig.GetCertificate
+// is wrapped, and TLS session resumption is switched off on that config,
+// because a resumed handshake presents no certificate to record: every new
+// connection does a full handshake.
+//
+// server.ConnContext is wrapped, so any callback already set keeps working.
+// If one server carries the middleware of several providers, pass the one
+// with channel binding on, if any.
+func ConfigureServer(server *http.Server, p *SSPIProvider) error {
+	if p == nil || p.middleware == nil {
+		return errors.New("gwim: ConfigureServer needs an SSPIProvider created with NewSSPIProvider")
 	}
+	return iauth.ConfigureServer(server, p.channelBinding)
 }

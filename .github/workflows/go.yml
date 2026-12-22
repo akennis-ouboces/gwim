@@ -26,3 +26,12 @@ jobs:
 
     - name: Test
       run: go test -v ./...
+
+    - name: Test with expensive contract checks
+      run: go test -tags gwim_contracts ./...
+
+    # A separate module (development-only gokrb5 dependency). Without a
+    # -server-url its live tests skip; the offline protocol tests run.
+    - name: Test multi-leg Kerberos client helpers
+      working-directory: integration_tests/krb5multileg
+      run: go test -tags integration ./...

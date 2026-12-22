@@ -79,7 +79,7 @@ func runDomainCase(t *testing.T, tt domainCase, mw func(http.Handler) http.Handl
 		}
 	})
 
-	req := httptest.NewRequest("GET", "http://example.com/", nil)
+	req := onConn(httptest.NewRequest("GET", "http://example.com/", nil), 1)
 	req.Header.Set(authorization, authHeader)
 	rr := httptest.NewRecorder()
 	mw(next).ServeHTTP(rr, req)

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/akennis/gwim"
@@ -19,7 +20,21 @@ func main() {
 	certSubject        := flag.String("cert-subject",          "localhost",      "The certificate's full Common Name or one of its DNS names (exact match, case-insensitive; run examples/list-certs to see the names in the store)")
 	certFromCurrentUser := flag.Bool("cert-from-current-user", false,            "Whether to pull the certificate from the CurrentUser store instead of LocalMachine")
 	useNTLM            := flag.Bool("use-ntlm",                false,            "Use NTLM instead of Kerberos (required for non-domain or localhost scenarios)")
+	allowedDomains     := flag.String("allowed-domains",       "",               "Comma-separated domains users may authenticate from, e.g. \"CORP,corp.example.com\" (list both the NetBIOS and DNS forms). Empty accepts any trusted domain")
+	channelBinding     := flag.String("channel-binding",       "off",            "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
 	flag.Parse()
+
+	var bindingMode gwim.ChannelBindingMode
+	switch *channelBinding {
+	case "", "off":
+		bindingMode = gwim.ChannelBindingOff
+	case "when-supported":
+		bindingMode = gwim.ChannelBindingWhenSupported
+	case "required":
+		bindingMode = gwim.ChannelBindingRequired
+	default:
+		log.Fatalf("invalid --channel-binding %q: use off, when-supported or required", *channelBinding)
+	}
 
 	// This handler only reads. Before adding one that changes state, put
 	// http.NewCrossOriginProtection() in front of the chain: browsers send
@@ -35,6 +50,15 @@ func main() {
 	if *useNTLM {
 		sspiOpts = append(sspiOpts, gwim.WithNTLM())
 	}
+	// Without an allow-list, a same-named user from any other trusted domain
+	// (or a local account on this machine) is indistinguishable by username.
+	if *allowedDomains != "" {
+		sspiOpts = append(sspiOpts, gwim.WithAllowedDomains(strings.Split(*allowedDomains, ",")...))
+	}
+	// Channel binding ties each login to this server's TLS certificate, so an
+	// authentication captured elsewhere cannot be relayed here. It also needs
+	// gwim.ConfigureServer on the http.Server, below.
+	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(bindingMode))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
 	if err != nil {
 		log.Fatal(err)
@@ -68,8 +92,10 @@ func main() {
 		IdleTimeout:       2 * time.Minute,
 	}
 
-	if *useNTLM {
-		gwim.ConfigureNTLM(srv)
+	// Required: prepares the server for the SSPI middleware. Without it every
+	// authenticated request is refused.
+	if err := gwim.ConfigureServer(srv, sspiProvider); err != nil {
+		log.Fatal(err)
 	}
 
 	log.Fatal(srv.ListenAndServeTLS("", ""))

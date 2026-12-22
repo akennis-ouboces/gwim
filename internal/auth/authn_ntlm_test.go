@@ -21,6 +21,7 @@ import (
 type mockNtlmServerContext struct {
 	username      string
 	updateErrs    []error
+	noChallenge   bool // continue without writing a CHALLENGE, as SSPI never should
 	updateIndex   int
 	releaseCalled bool
 	releases      int
@@ -37,8 +38,16 @@ func (m *mockNtlmServerContext) Update(outDesc, inDesc *sspi.SecBufferDesc) erro
 	}
 	err := m.updateErrs[m.updateIndex]
 	m.updateIndex++
+	if err == sspi.SEC_I_CONTINUE_NEEDED && !m.noChallenge && outDesc != nil && outDesc.Buffers != nil {
+		// Real NTLM always answers a NEGOTIATE with a CHALLENGE message.
+		outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
+	}
 	return err
 }
+
+// fakeNtlmChallenge stands in for the CHALLENGE message a continuing NTLM
+// leg produces; the mocks only report its length.
+const fakeNtlmChallenge = "NTLMSSP\x00\x02"
 
 func (m *mockNtlmServerContext) Release() error {
 	m.releaseCalled = true
@@ -157,7 +166,9 @@ func TestNtlmAuthn(t *testing.T) {
 					{updateErrs: []error{sspi.SEC_I_CONTINUE_NEEDED}},
 				},
 			},
-			expectedStatus: http.StatusUnauthorized,
+			// Refused before SSPI: the server was not prepared by
+			// ConfigureServer.
+			expectedStatus: http.StatusInternalServerError,
 			connID:         0,
 		},
 	}
@@ -178,9 +189,8 @@ func TestNtlmAuthn(t *testing.T) {
 			if tt.setupContext != nil {
 				req = tt.setupContext(req)
 			}
-			if tt.connID != 0 {
-				ctx := context.WithValue(req.Context(), ContextKeyConnID, tt.connID)
-				req = req.WithContext(ctx)
+			if tt.connID != 0 || tt.name != "MissingConnID" {
+				req = onConn(req, max(tt.connID, 1))
 			}
 			if tt.authHeader != "" {
 				req.Header.Set(authorization, tt.authHeader)
@@ -227,7 +237,7 @@ func TestNtlmAuthn_CustomHandlers(t *testing.T) {
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
 		authCache := cache.New(1*time.Minute, 2*time.Minute)
 		handler := ntlmAuthn(nil, nil, authCache, opts, ServerAuthOptions{})
-		req := httptest.NewRequest("GET", "http://example.com/foo", nil)
+		req := onConn(httptest.NewRequest("GET", "http://example.com/foo", nil), 1)
 		rr := httptest.NewRecorder()
 
 		handler(nil).ServeHTTP(rr, req)

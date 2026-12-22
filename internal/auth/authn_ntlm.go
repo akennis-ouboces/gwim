@@ -115,12 +115,13 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 
 	// cbt carries the TLS channel bindings the client's token must match; it
 	// is empty when channel binding is off.
-	step := func(clientToken, cbt []byte, connID uint64) (username string, token []byte, authDone bool, err error) {
+	step := func(r *http.Request, clientToken, cbt []byte, connID uint64) (username string, token []byte, authDone bool, err error) {
 		var sess *ntlmSession
 		authID := fmt.Sprintf("N%d", connID)
 		if cached, found := authCache.Get(authID); found {
 			sess, _ = cached.(*ntlmSession)
 		}
+		alreadyKept := sess != nil
 		if sess == nil {
 			sess = &ntlmSession{ctx: np.NewServerContext(serverCreds, acceptFlags)}
 		}
@@ -170,17 +171,26 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			sess.release()
 			return "", nil, false, err
 		}
+		// Each kept handshake holds an SSPI context in LSASS, and a client
+		// can leave one half finished for the price of one token: cap how
+		// many are kept, and drop each when its connection closes rather
+		// than only when it expires.
+		if err := admitHandshake(authCache, alreadyKept, srvOpts); err != nil {
+			sess.release()
+			return "", nil, false, err
+		}
 		authCache.Set(authID, sess, cache.DefaultExpiration)
+		dropOnClose(r, authCache, authID)
 		return "", challenge, false, nil
 	}
 
 	// handleNTLM is step with its contract checked.
-	handleNTLM := func(clientToken, cbt []byte, connID uint64) (string, []byte, bool, error) {
+	handleNTLM := func(r *http.Request, clientToken, cbt []byte, connID uint64) (string, []byte, bool, error) {
 		contract.Require(len(clientToken) > 0, "handleNTLM needs a client token")
 		// Connection 0 would be one cache slot shared by every unconfigured
 		// connection; the middleware refuses such requests before this.
 		contract.Require(connID != 0, "handleNTLM needs the connection's ID")
-		username, token, authDone, err := step(clientToken, cbt, connID)
+		username, token, authDone, err := step(r, clientToken, cbt, connID)
 		// A finished handshake sends nothing back, and one still in progress
 		// always has a challenge to send.
 		contract.Ensure(!authDone || token == nil, "completed NTLM handshake produced a challenge")
@@ -251,7 +261,7 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			return nil
 		}
 
-		username, outputToken, authDone, err := handleNTLM(clientToken, cbt, connID)
+		username, outputToken, authDone, err := handleNTLM(r, clientToken, cbt, connID)
 
 		if err != nil {
 			authCache.Delete(authID)

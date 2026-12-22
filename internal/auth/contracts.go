@@ -5,6 +5,7 @@
 package auth
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -77,5 +78,8 @@ func (m ChannelBindingMode) Validate() error {
 
 // Validate reports an error for options that no middleware can honour.
 func (o ServerAuthOptions) Validate() error {
+	if o.MaxPendingHandshakes < 0 {
+		return errors.New("gwim: the cap on pending handshakes (WithMaxPendingHandshakes) must be positive")
+	}
 	return o.ChannelBinding.Validate()
 }

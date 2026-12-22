@@ -5,6 +5,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -156,6 +157,9 @@ func (k *sspiKerberosContext) PackageName() (string, error) {
 // middleware refuses it rather than downgrade silently.
 const kerberosPackage = "Kerberos"
 
+// ntlmSignature opens every raw NTLM message.
+var ntlmSignature = []byte("NTLMSSP\x00")
+
 // kerberosSession owns one in-progress Negotiate server context between the
 // legs of a multi-leg handshake, the same way ntlmSession does for NTLM.
 type kerberosSession struct {
@@ -235,6 +239,13 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 			errHndlrs.GetOnInvalidToken()(w, r, err)
 			return nil
 		}
+		// A raw NTLM message can only ever end in NTLM, which is refused
+		// once the handshake completes. Refuse it now, before SSPI builds a
+		// context the client need never finish.
+		if strings.EqualFold(wantPackage, kerberosPackage) && bytes.HasPrefix(clientToken, ntlmSignature) {
+			errHndlrs.GetOnAuthFailed()(w, r, errors.New("client offered a raw NTLM token, not Kerberos"))
+			return nil
+		}
 
 		// Fail closed: with binding on, a request whose bindings cannot be
 		// worked out is refused rather than authenticated unbound.
@@ -261,6 +272,7 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 				sess, _ = v.(*kerberosSession)
 			}
 		}
+		alreadyKept := sess != nil
 		// end drops the handshake: the cache entry, whose eviction
 		// releases it, and the context itself, which may not be cached.
 		end := func() {
@@ -303,7 +315,17 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 				return nil
 			}
 			contract.Invariant(sessID != "", "a trackable handshake has no session ID")
+			// Each kept handshake holds an SSPI context in LSASS, and a
+			// client can leave one half finished for the price of one
+			// token: cap how many are kept, and drop each when its
+			// connection closes rather than only when it expires.
+			if err := admitHandshake(sessions, alreadyKept, srvOpts); err != nil {
+				end()
+				errHndlrs.GetOnAuthFailed()(w, r, err)
+				return nil
+			}
 			sessions.Set(sessID, sess, cache.DefaultExpiration)
+			dropOnClose(r, sessions, sessID)
 			w.Header().Set(wwwAuthenticate, negotiate+" "+base64.StdEncoding.EncodeToString(outToken))
 			errHndlrs.GetOnUnauthorized()(w, r, errors.New("negotiation in progress"))
 			return nil

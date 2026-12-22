@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
+	"sync"
 	"sync/atomic"
 
 	"github.com/akennis/gwim/internal/contract"
+	"github.com/patrickmn/go-cache"
 )
 
 // ErrServerNotConfigured is the error the authentication middlewares report,
@@ -63,17 +66,113 @@ func ConfigureServer(server *http.Server, mode ChannelBindingMode) (err error) {
 // installConnIDs wraps server.ConnContext so that each connection's context
 // carries a unique connection ID. IDs start at 1, so 0 always means "not
 // configured".
+//
+// It also wraps server.ConnState so that a handshake a middleware left half
+// finished on a connection is dropped as soon as that connection closes or is
+// hijacked, rather than holding its SSPI context until the cache expires it.
 func installConnIDs(server *http.Server) {
 	var next atomic.Uint64
+	// open maps each live connection to its closer. ConnContext runs before
+	// the connection's first ConnState call, and every connection ends with
+	// StateClosed or StateHijacked, which removes it.
+	var open sync.Map
 	existing := server.ConnContext
 	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		if existing != nil {
 			ctx = existing(ctx, c)
 		}
 		// No contract check here: ConnContext runs outside any handler, where
-		// a panic would take the whole process down.
+		// a panic would take the whole process down. For the same reason a
+		// connection type that cannot be a map key is not tracked; its
+		// handshakes still expire from the cache.
+		closer := &connCloser{}
+		if c != nil && reflect.TypeOf(c).Comparable() {
+			open.Store(c, closer)
+		}
+		ctx = context.WithValue(ctx, ContextKeyConnCloser, closer)
 		return context.WithValue(ctx, ContextKeyConnID, next.Add(1))
 	}
+	existingState := server.ConnState
+	server.ConnState = func(c net.Conn, state http.ConnState) {
+		if existingState != nil {
+			existingState(c, state)
+		}
+		if state != http.StateClosed && state != http.StateHijacked {
+			return
+		}
+		if c == nil || !reflect.TypeOf(c).Comparable() {
+			return
+		}
+		if v, ok := open.LoadAndDelete(c); ok {
+			v.(*connCloser).close()
+		}
+	}
+}
+
+// connCloser holds the cleanups to run when one connection closes: the
+// middlewares register one for each handshake they keep for the connection.
+type connCloser struct {
+	mu      sync.Mutex
+	closed  bool
+	cleanup map[any]func()
+}
+
+// onClose registers f to run when the connection closes, replacing any
+// cleanup already registered under key, so a connection that runs many
+// handshakes holds at most one cleanup per key. On a connection that has
+// already closed f runs at once.
+func (c *connCloser) onClose(key any, f func()) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		f()
+		return
+	}
+	if c.cleanup == nil {
+		c.cleanup = make(map[any]func())
+	}
+	c.cleanup[key] = f
+	c.mu.Unlock()
+}
+
+// close runs every registered cleanup, once.
+func (c *connCloser) close() {
+	c.mu.Lock()
+	fs := c.cleanup
+	c.cleanup = nil
+	c.closed = true
+	c.mu.Unlock()
+	for _, f := range fs {
+		f()
+	}
+}
+
+// handshakeKey names one middleware's handshake on one connection: the cache
+// it is kept in, and its key there.
+type handshakeKey struct {
+	sessions *cache.Cache
+	id       string
+}
+
+// dropOnClose arranges for the handshake kept under id in sessions to be
+// deleted - and so, through the cache's eviction callback, released - when
+// r's connection closes. A request that carries no closer (a server
+// ConfigureServer did not prepare, or a test) relies on the cache expiry
+// alone.
+func dropOnClose(r *http.Request, sessions *cache.Cache, id string) {
+	if c, _ := r.Context().Value(ContextKeyConnCloser).(*connCloser); c != nil {
+		c.onClose(handshakeKey{sessions, id}, func() { sessions.Delete(id) })
+	}
+}
+
+// admitHandshake reports whether sessions may take one more half-finished
+// handshake under the limit in o. A handshake already kept there is always
+// admitted: only a new one adds to the count.
+func admitHandshake(sessions *cache.Cache, alreadyKept bool, o ServerAuthOptions) error {
+	if alreadyKept || sessions.ItemCount() < o.maxPendingHandshakes() {
+		return nil
+	}
+	return ErrTooManyHandshakes
 }
 
 // serverConnection returns the ID ConfigureServer gave r's connection, or

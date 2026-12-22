@@ -53,6 +53,16 @@ type ContractViolation = contract.Violation
 // http.Server that ConfigureServer was not applied to, and was refused.
 var ErrServerNotConfigured = iauth.ErrServerNotConfigured
 
+// ErrTooManyHandshakes is the error AuthErrorHandlers.OnAuthFailed receives
+// when a login needs a second leg but the SSPIProvider already holds as many
+// half-finished handshakes as WithMaxPendingHandshakes allows. A handler
+// that recognises it with errors.Is may answer 503 Service Unavailable.
+var ErrTooManyHandshakes = iauth.ErrTooManyHandshakes
+
+// DefaultMaxPendingHandshakes is the cap WithMaxPendingHandshakes sets when
+// the option is not given.
+const DefaultMaxPendingHandshakes = iauth.DefaultMaxPendingHandshakes
+
 // --- Context helpers ---
 
 // User returns the authenticated username from the request context.
@@ -221,6 +231,7 @@ type sspiConfig struct {
 	errHandlers    AuthErrorHandlers
 	allowedDomains []string
 	channelBinding ChannelBindingMode
+	maxPending     int
 }
 
 // SSPIOption configures an SSPIProvider.
@@ -258,6 +269,26 @@ func WithSSPIErrorHandlers(h AuthErrorHandlers) SSPIOption {
 func WithAllowedDomains(domains ...string) SSPIOption {
 	return func(c *sspiConfig) {
 		c.allowedDomains = append(c.allowedDomains, domains...)
+	}
+}
+
+// WithMaxPendingHandshakes caps the logins the provider keeps between legs,
+// DefaultMaxPendingHandshakes when not given. Every NTLM login takes two legs;
+// Kerberos usually finishes in one. Each login kept holds a Windows security
+// context, and any client, before it has authenticated, can start one, so
+// the cap bounds what unauthenticated clients can make the server hold. Once
+// it is reached, a login that needs a second leg is refused through
+// AuthErrorHandlers.OnAuthFailed with ErrTooManyHandshakes until others
+// finish, expire (after a minute) or their connections close. n must be
+// positive.
+func WithMaxPendingHandshakes(n int) SSPIOption {
+	return func(c *sspiConfig) {
+		c.maxPending = n
+		if n == 0 {
+			// Zero means "default" inside; asked for explicitly, it is an
+			// error like any other non-positive cap.
+			c.maxPending = -1
+		}
 	}
 }
 
@@ -320,7 +351,7 @@ func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 	if err := applyOptions(cfg, opts); err != nil {
 		return nil, err
 	}
-	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding}
+	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding, MaxPendingHandshakes: cfg.maxPending}
 	// Checked before acquiring credentials, so this error path has nothing
 	// to release.
 	if err := srvOpts.Validate(); err != nil {
@@ -966,7 +997,9 @@ func GetCertificateFuncExact(certSubject string, store CertStore, refreshThresho
 // because a resumed handshake presents no certificate to record: every new
 // connection does a full handshake.
 //
-// server.ConnContext is wrapped, so any callback already set keeps working.
+// server.ConnContext and server.ConnState are wrapped, so any callbacks
+// already set keep working. The ConnState hook drops a login a client left
+// half finished as soon as its connection closes.
 // If one server carries the middleware of several providers, pass the one
 // with channel binding on, if any.
 func ConfigureServer(server *http.Server, p *SSPIProvider) error {

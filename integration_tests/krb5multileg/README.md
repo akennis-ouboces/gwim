@@ -62,6 +62,13 @@ server `-channel-binding` mode: gwim asks Windows for replay detection
 explicitly only when binding is on, so `off` is the mode it tells you most
 about.
 
+Both have passed against a gwim server on Windows with an Active Directory
+domain controller (December 2026), under `required` and `off`. Windows
+refused replays in both modes, so its Kerberos replay check does not depend on
+gwim requesting it. It refused the other service's ticket with
+`KRB_AP_ERR_MODIFIED`, carried in a SPNEGO accept-incomplete reply, which the
+test counts as a refusal.
+
 The decoy is an OID under IANA's documentation enterprise number, which no
 server implements. Each test checks that every leg used the same connection and
 that the server's AP-REP decrypts and matches the authenticator (mutual

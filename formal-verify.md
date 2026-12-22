@@ -36,6 +36,8 @@ code-level proof, tests) and by the assumptions it rests on.
 | TLS stack and certificate validation | Trusted | Assumed sound; channel binding semantics taken from RFC 5929 |
 | Active Directory | Trusted | Assumed to answer searches faithfully; outages modelled as failures |
 | Go runtime, `unsafe` | Trusted | `unsafe` surface minimised and run under `checkptr` |
+| `net/http` server plumbing (`ConnContext`, connection contexts reaching `GetCertificate` and handlers) | Trusted | Assumed to run `ConnContext` once per connection before any of its requests; `ConfigureServer`'s postconditions and the per-request configuration check guard its use |
+| `gokrb5` (development-only module `integration_tests/krb5multileg`) | Test tooling | Not part of gwim; used only to drive real SSPI with hand-built SPNEGO/Kerberos tokens. Its own correctness matters only for the evidence it produces, and its protocol code is checked offline against a simulated acceptor |
 
 Every assumption gets an ID (`A-SSPI-1`, `A-TLS-2`, …) in
 `docs/verification/assumptions.md`. Every proof states the IDs it depends on.
@@ -48,9 +50,9 @@ vocabulary.
 
 | ID | Claim | Primary evidence |
 |---|---|---|
-| **C1** | **Fail closed.** No request reaches the next handler unless SSPI completed a context with the expected package, the principal has a non-empty user and domain, and the domain passes the allow-list. Every other path answers the request itself. | TLA+ server model; Gobra proof of the decision function; `FuzzKerberosAuthnIdentity` |
+| **C1** | **Fail closed.** No request reaches the next handler unless it arrived on a server prepared by `ConfigureServer` (a non-zero connection ID, and with channel binding on a certificate holder), SSPI completed a context with the expected package, the principal has a non-empty user and domain, and the domain passes the allow-list. Every other path answers the request itself; a request on an unprepared server is refused before SSPI is called, restored identities included. | TLA+ server model; Gobra proof of the decision function; `FuzzKerberosAuthnIdentity`; `TestMiddlewares_RefuseUnconfiguredServer`, `TestMiddlewareRefusesUnconfiguredServer`, `TestConfigureServer_TwoProvidersOnOneServer` |
 | **C2** | **Credentials stay home.** Outbound tokens are sent only to allowed hosts, only over https unless explicitly allowed, and never on a redirect elsewhere. | TLA+ client model; Gobra proof of `mayAuthenticate` |
-| **C3** | **No relay under binding.** With `ChannelBindingRequired`, a token obtained by a malicious server cannot be used to authenticate to a gwim server. The exact weakening under `ChannelBindingWhenSupported` is characterised. | Tamarin model of HTTP Negotiate + TLS + channel binding |
+| **C3** | **No relay under binding.** With `ChannelBindingRequired`, a token obtained by a malicious server cannot be used to authenticate to a gwim server. The exact weakening under `ChannelBindingWhenSupported` is characterised. | Tamarin model of HTTP Negotiate + TLS + channel binding; live enforcement matrix against AD (see *Observed behaviour*) |
 | **C4** | **Bound to the right connection.** An outbound token that carries channel bindings is sent only on the connection whose certificate it carries. | TLA+ client model; Tamarin model |
 | **C5** | **Mutual authentication.** A response is returned to the caller only if the server's final token, when present, completed the security context. | TLA+ client model |
 | **C6** | **Exactly-once release.** Every SSPI context, LDAP connection and certificate source is released exactly once and never used after release. | TLA+ models of handshake sessions, LDAP pool, cert refresh |
@@ -74,8 +76,13 @@ Write the assumptions down, then test the ones that can be tested:
   every leg. The state space is small enough to cover exhaustively, which
   makes this bounded model checking by testing.
 - **Conformance traces.** Run real SSPI (NTLM over loopback; Kerberos
-  across machines with the existing integration harness), record the traces,
-  and check them against the contract model.
+  across machines with the existing integration harness and with
+  `integration_tests/krb5multileg`), record the traces, and check them against
+  the contract model. `krb5multileg` builds its SPNEGO and Kerberos tokens
+  itself, so it can drive the server's SSPI through sequences no ordinary
+  client produces: no optimistic token, a non-preferred mechanism with a
+  mechListMIC exchange, missing or wrong channel bindings, replays, tickets
+  for other services.
 - **`unsafe` audit.** Minimise and document every `unsafe` conversion; run
   the suite under `-gcflags=all=-d=checkptr`.
 
@@ -85,9 +92,11 @@ Model the concurrent, stateful parts of gwim in TLA+ (PlusCal where it reads
 better) and check them with TLC at small bounds; Apalache can be added for
 larger or unbounded checks. Four specifications:
 
-1. Inbound handshake: session cache keyed by connection ID, eviction,
-   HTTP/1 vs HTTP/2, concurrent requests on one connection, restored
-   identities.
+1. Inbound handshake: server configuration (prepared by `ConfigureServer`
+   or not, with or without certificate capture), session cache keyed by
+   connection ID, eviction, HTTP/1 vs HTTP/2, concurrent requests on one
+   connection, restored identities, SSPI continuations that carry a
+   KRB-ERROR rather than a mechanism token.
 2. Outbound handshake: legs, NTLM fallback, mutual authentication, the
    `GotConn` binding of the first token, allowed hosts.
 3. LDAP group lookup: pool, semaphore, retry on stale connection, `Close`,
@@ -138,6 +147,38 @@ binding state, SSPI step result, configuration; output: an action such as
 *refuse with handler X*, *challenge with token T*, *hand on identity (u, d)*
 — gives one artefact that is model-checked in TLA+, proved in Gobra and
 fuzzed. The handlers become thin shells that perform the action.
+
+### Observed behaviour (conformance evidence to date)
+
+Live runs of `integration_tests/krb5multileg` against a gwim server on
+Windows with an Active Directory domain controller (December 2026) settled
+these behaviours of SSPI, which the models take as assumptions:
+
+- **Multi-leg Negotiate.** A `NegTokenInit` with no optimistic token is
+  answered `accept-incomplete` naming Kerberos, and the AP-REQ is accepted on
+  the next leg of the same connection. With a non-preferred mechanism listed
+  first, both sides exchange a mechListMIC and the login takes three legs.
+- **Channel binding enforcement**, one- and multi-leg:
+
+  | Client sends | `Off` | `WhenSupported` | `Required` |
+  |---|---|---|---|
+  | correct binding | accept | accept | accept |
+  | no binding, no `KERB_AP_OPTIONS_CBT` | accept | accept | refuse |
+  | no binding, claims `KERB_AP_OPTIONS_CBT` | accept | refuse | refuse |
+  | binding for another certificate | accept | refuse | refuse |
+
+  This is the concrete answer to "what does `WhenSupported` admit": exactly a
+  client that neither binds nor claims to; Tamarin should reproduce it.
+- **Replay.** An AP-REQ the server has accepted is refused when sent again,
+  on the same connection or a new one, under `Required` and under `Off`.
+  Windows' Kerberos replay detection does not depend on gwim passing
+  `ASC_REQ_REPLAY_DETECT`, which it does only with binding on.
+- **Wrong service.** A valid ticket for another service is refused with
+  `KRB_AP_ERR_MODIFIED`. SSPI returns it as a continuation
+  (`SEC_I_CONTINUE_NEEDED`, a KRB-ERROR as the output token), so the
+  middleware answers 401 `accept-incomplete` and keeps the context until the
+  session cache evicts it. Nothing is authenticated; the retained context is
+  the open question below.
 
 ## Tooling and repository layout
 
@@ -199,9 +240,20 @@ protocol-level finding.
   identity (`SetIdentity`) skips the SSPI middleware, including the
   `WithAllowedDomains` check. Is a session created before an allow-list change
   meant to survive it? The inbound model must encode one answer.
-- **`ChannelBindingWhenSupported`.** Once Tamarin characterises what it
-  admits, should the documentation recommend `Required` wherever clients
-  allow it?
+- **`ChannelBindingWhenSupported`.** The live matrix above shows what it
+  admits: clients that neither bind nor claim to. Once Tamarin confirms that
+  this is the whole weakening, should the documentation recommend `Required`
+  wherever clients allow it?
 - **NTLM fallback binding source.** If the model shows the previous-response
   certificate can differ from the connection carrying the NTLM leg, should
   the fallback bind in `GotConn` like the Kerberos path?
+- **Contexts kept after a KRB-ERROR continuation.** SSPI hands back a
+  rejected AP-REQ as a continuation carrying a KRB-ERROR. The middleware keeps
+  that context for the connection until eviction, though for errors such as
+  `KRB_AP_ERR_MODIFIED` no further leg can succeed. Should it drop the context
+  at once (cheaper, simpler C6), or keep it so that recoverable errors such as
+  `KRB_AP_ERR_SKEW` can be retried?
+- **Relying on default replay detection.** Replays are refused in every mode,
+  but under `ChannelBindingOff` only because Windows checks by default. Should
+  gwim pass `ASC_REQ_REPLAY_DETECT` in every mode, so the property no longer
+  rests on an unrequested default?

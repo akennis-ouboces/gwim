@@ -22,13 +22,21 @@ Status values: `todo`, `doing`, `done`, `blocked`.
     `InitializeSecurityContext` and what each implies; `BufferSize` never
     exceeds the buffer supplied; `QueryContextAttributes` name pointers are
     non-nil on `SEC_E_OK`; `SECBUFFER_CHANNEL_BINDINGS` is checked when
-    supplied; `ASC_REQ_ALLOW_MISSING_BINDINGS` semantics; Negotiate reports
-    the package it settled on.
+    supplied; `ASC_REQ_ALLOW_MISSING_BINDINGS` semantics (observed: admits
+    a client that neither binds nor sets `KERB_AP_OPTIONS_CBT`); Negotiate
+    reports the package it settled on; a `NegTokenInit` without an optimistic
+    token yields `SEC_I_CONTINUE_NEEDED`; a rejected AP-REQ may come back as
+    `SEC_I_CONTINUE_NEEDED` with a KRB-ERROR as the output token.
   - `A-KRB-*`: Kerberos AP exchange authenticates the client principal and,
-    with mutual auth, the service (cite the CryptoVerif work).
+    with mutual auth, the service (cite the CryptoVerif work); the acceptor
+    refuses a replayed authenticator whether or not `ASC_REQ_REPLAY_DETECT`
+    is passed (observed); a ticket for another service fails with
+    `KRB_AP_ERR_MODIFIED` (observed).
   - `A-TLS-*`: certificate validation; meaning of `tls-server-end-point`;
     resumed handshakes present no certificate.
   - `A-HTTP-*`: net/http passes the connection context to `GetCertificate`;
+    `ConnContext` runs once per connection, before any of its requests, so
+    the IDs `ConfigureServer` assigns are unique and present on every request;
     HTTP/1.x carries one request at a time per connection; `GotConn` runs
     before the request is written.
   - `A-LDAP-*`: per-operation timeout bounds every call; a search that
@@ -43,9 +51,11 @@ Status values: `todo`, `doing`, `done`, `blocked`.
   (states: *fresh*, *continuing*, *complete*, *failed*, *released*;
   transitions labelled by status code and buffer effects).
 - **Done when:** the model covers every code the code under test switches on
-  (`SEC_E_OK`, `SEC_I_CONTINUE_NEEDED`, `SEC_I_COMPLETE_NEEDED`,
+  (`SEC_E_OK`, `SEC_I_CONTINUE_NEEDED` - with a mechanism token or with a
+  KRB-ERROR as output, `SEC_I_COMPLETE_NEEDED`,
   `SEC_I_COMPLETE_AND_CONTINUE`, `SEC_E_UNSUPPORTED_FUNCTION`, any other
-  error), and FV-0.3 uses it as its oracle.
+  error), and FV-0.3 uses it as its oracle. The behaviours recorded under
+  *Observed behaviour* in `formal-verify.md` are transitions of the model.
 
 ### FV-0.3 Exhaustive SSPI fault injection
 - **Status:** todo · **Estimate:** 3d · **Depends on:** FV-0.2
@@ -56,6 +66,10 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 - **Seams:** `kerberosProvider` / `kerberosServerContext`,
   `ntlmProvider` / `ntlmServerContext`, `clientSecurityProvider` /
   `clientSecurityContext`, `channelBoundProvider`.
+- **Also enumerate:** the server's configuration on each request - no
+  connection ID, an ID without a certificate holder, an ID with an empty
+  holder (plain HTTP), an ID with a recorded certificate - against each
+  channel binding mode.
 - **Done when:** for every enumerated sequence, the test asserts C1 (or C5 for
   the client), that every context is released exactly once, and that no
   contract violation is raised; the run is part of `go test ./...`.
@@ -66,8 +80,9 @@ Status values: `todo`, `doing`, `done`, `blocked`.
   `sspiNtlmContext`, `spnegoCBTContext` and `ntlmCBTContext` (build tag
   `gwim_trace`) that logs (call, inputs summary, status, output length); a
   checker that replays logs against the FV-0.2 model.
-- **Runs:** NTLM over loopback locally; Kerberos via
-  `integration_tests/cmd/remoteclient` across machines.
+- **Runs:** NTLM over loopback locally; Kerberos across machines with the
+  `integration_tests` harness (Windows SSPI client) and
+  `integration_tests/krb5multileg` (hand-built tokens; see FV-0.6).
 - **Done when:** traces from both packages, with and without channel binding,
   conform to the model; any deviation is either a model fix or a recorded
   assumption violation.
@@ -84,6 +99,19 @@ Status values: `todo`, `doing`, `done`, `blocked`.
   `-gcflags=all=-d=checkptr`, and each `unsafe` site has a comment naming
   its assumption ID.
 
+### FV-0.6 Live Kerberos conformance tests from a non-Windows client
+- **Status:** done (December 2026) · **Estimate:** — · **Depends on:** —
+- **Produced:** `integration_tests/krb5multileg`, a separate Go module so its
+  `gokrb5` dependency stays out of gwim. Offline tests check its SPNEGO,
+  channel binding, AP-REP and mechListMIC code against gokrb5's decoder and a
+  simulated acceptor; live tests (build tag `integration`) cover one-leg,
+  no-optimistic-token and decoy-mechanism logins, the channel binding
+  enforcement matrix in every mode, replay on the same and a new connection,
+  and a ticket for another service.
+- **Result:** all pass against a gwim server on Windows with AD. The observed
+  SSPI behaviours are recorded in `formal-verify.md` and feed FV-0.1, FV-0.2
+  and FV-3.1. Not yet done: recording these runs as traces (FV-0.4).
+
 ---
 
 ## Phase 1 — Decision functions and the inbound model
@@ -93,8 +121,10 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 - **Produce:** in `internal/auth/decide.go`, a pure function per middleware
   step, e.g.
   `decideKerberos(in KerberosInput) KerberosAction` where the input is the
-  header, restored-identity state, channel-binding result, trackability,
-  session state and SSPI step result, and the action is one of
+  server configuration (connection ID, certificate holder), header,
+  restored-identity state, channel-binding result, trackability, session
+  state and SSPI step result, and the action is one of
+  *refuse as not configured*,
   *pass on (r)*, *challenge(token)*, *refuse(handler, err)*,
   *hand on identity(user, domain, mutualToken)*. Same for NTLM and for the
   LDAP `enrich` step.
@@ -111,13 +141,17 @@ Status values: `todo`, `doing`, `done`, `blocked`.
   per connection, the session cache keyed by connection ID with eviction,
   `kerberosSession` / `ntlmSession` with mutex and `released`, the SSPI
   contract model as the environment, restored identities, the allow-list.
-- **Invariants:** C1 (a request is handed on only with a completed context,
-  the expected package, non-empty user and domain, allowed domain); C6
+- **Model also:** servers prepared by `ConfigureServer` or not, with or
+  without certificate capture; SSPI continuations that carry a KRB-ERROR.
+- **Invariants:** C1 (a request is handed on only on a prepared server, with
+  a completed context, the expected package, non-empty user and domain,
+  allowed domain; a request on an unprepared server never reaches SSPI); C6
   (release exactly once, no `Update` after release); a challenge is only ever
-  cached under the connection that received it.
+  cached under the connection that received it, and connection 0 never
+  carries a session.
 - **Done when:** TLC passes at bounds of 2 connections × 3 requests × 3 legs,
   and deliberately broken variants (drop the empty-user check, drop
-  `released`) produce counterexamples.
+  `released`, drop the configuration check) produce counterexamples.
 
 ### FV-1.3 Trace validation for the inbound model
 - **Status:** todo · **Estimate:** 3d · **Depends on:** FV-1.2
@@ -133,6 +167,25 @@ Status values: `todo`, `doing`, `done`, `blocked`.
   outside `WithAllowedDomains` be handed on?
 - **Produce:** a decision recorded in `formal-verify.md`, encoded in
   FV-1.2, and the code, docs and a regression test brought in line.
+
+### FV-1.5 Decide what happens to a context after a KRB-ERROR continuation
+- **Status:** todo · **Estimate:** 0.5d · **Depends on:** —
+- **Question:** SSPI returns a refused AP-REQ as a continuation carrying a
+  KRB-ERROR, and the Kerberos middleware keeps that context until eviction.
+  Drop it at once, or keep it so that recoverable errors (`KRB_AP_ERR_SKEW`)
+  can be retried on the next leg?
+- **Produce:** a decision in `formal-verify.md`, encoded in FV-1.2, and the
+  code and a regression test brought in line (the `krb5multileg`
+  wrong-service test already drives this path against real SSPI).
+
+### FV-1.6 Decide whether to request replay detection in every mode
+- **Status:** todo · **Estimate:** 0.5d · **Depends on:** —
+- **Question:** gwim passes `ASC_REQ_REPLAY_DETECT` only with channel binding
+  on. Replays were refused live under `ChannelBindingOff` too, but only by
+  Windows' default. Request it in every mode?
+- **Produce:** a decision in `formal-verify.md`; if yes, the flag change,
+  `TestChannelBindingMode_AcceptFlags` updated, and the `krb5multileg` replay
+  test re-run in every mode.
 
 ---
 
@@ -202,7 +255,11 @@ Status values: `todo`, `doing`, `done`, `blocked`.
   - *mutual_auth*: a client that accepts the final token was talking to the
     holder of the service key.
   - *when_supported_attack*: an executable attack trace under
-    `ChannelBindingWhenSupported` with a client that sends no binding.
+    `ChannelBindingWhenSupported` with a client that sends no binding and no
+    `KERB_AP_OPTIONS_CBT`, and no attack for one that claims it - matching
+    the live matrix in `formal-verify.md`.
+  - *no_replay*: under assumption `A-KRB-*` (replay cache), an accepted
+    AP-REQ authenticates at most one request.
 - **Done when:** lemmas proved (or attacks found and reported), proofs
   reproducible from a script in CI or a documented manual run.
 
@@ -217,10 +274,11 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 
 ### FV-3.3 TLS resumption and the server-side binding
 - **Status:** todo · **Estimate:** 2d · **Depends on:** FV-3.1
-- **Question:** with session tickets disabled by `ConfigureServerCertCapture`,
+- **Question:** with session tickets disabled by `ConfigureServer` (channel
+  binding on; internally `ConfigureServerCertCapture`),
   are the resumption attacks of the *Triple Handshakes* family excluded for
   `tls-server-end-point`? What if a caller re-enables tickets after calling
-  `ConfigureServer` (with channel binding on)?
+  it?
 - **Produce:** model extension and, if needed, a runtime check (for example
   in the middleware: refuse binding when the connection was resumed).
 
@@ -299,13 +357,13 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 
 | Phase | Tasks | Estimate |
 |---|---|---|
-| 0 | FV-0.1 – FV-0.5 | 11d |
-| 1 | FV-1.1 – FV-1.4 | 12.5d |
+| 0 | FV-0.1 – FV-0.6 | 11d (FV-0.6 done) |
+| 1 | FV-1.1 – FV-1.6 | 13.5d |
 | 2 | FV-2.1 – FV-2.4 | 14d |
 | 3 | FV-3.1 – FV-3.3 | 13d |
 | 4 | FV-4.1 – FV-4.3 | 13d |
 | 5 | FV-5.1 – FV-5.2 | 4d |
-| **Total** | | **≈ 67.5d** |
+| **Total** | | **≈ 68.5d** |
 
-Recommended first sprint: FV-0.1, FV-0.5, FV-1.4, then FV-1.1 — they need no
-new tooling and unblock everything else.
+Recommended first sprint: FV-0.1, FV-0.5, FV-1.4, FV-1.5, FV-1.6, then
+FV-1.1 — they need no new tooling and unblock everything else.

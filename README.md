@@ -96,6 +96,8 @@ Your Application Handler
 > [!IMPORTANT]
 > **Middleware Order:** `SSPIProvider` must always be applied *before* `LDAPProvider` (i.e. `SSPIProvider` should be the outermost middleware). This ensures the user's identity is established in the request context before the LDAP provider attempts to look up their group memberships.
 
+For a step-by-step walkthrough of a Kerberos login from Chrome, with a sequence diagram covering server startup, each Windows SSPI call on both sides, multi-leg continuation and channel binding, see [How a Kerberos login works](docs/kerberos-flow.md).
+
 ## Usage Examples
 
 See the [examples](examples) directory for complete, runnable servers:
@@ -466,7 +468,7 @@ handler = http.NewCrossOriginProtection().Handler(handler) // Go 1.25+
 
 ### Relayed logins
 
-An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. `WithChannelBinding` stops this by tying each login to your TLS certificate; it is off by default. NTLM is the more exposed of the two protocols and is intended here for local development only.
+An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. `WithChannelBinding` stops this by tying each login to your TLS certificate; it is off by default. NTLM is the more exposed of the two protocols and is intended here for local development only. [How a Kerberos login works](docs/kerberos-flow.md) shows where the binding is computed on each side and where it is checked.
 
 ### Outbound credentials
 

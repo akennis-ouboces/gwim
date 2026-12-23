@@ -10,6 +10,7 @@
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --spn HTTP/ca01.corp.local
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --ntlm-fallback
+//	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --require-mutual
 //	go run ./examples/auth-get --url https://ca01.corp.local/certsrv/ --insecure
 //	go run ./examples/auth-get --url http://localhost:8080/ --allow-http
 //
@@ -19,6 +20,9 @@
 //   - Credentials are only sent to the host in --url.
 //   - Kerberos only, unless --ntlm-fallback is given. With it, a server that
 //     answers the Kerberos attempt with a bare 401 is offered an NTLM exchange.
+//   - Kerberos mutual authentication is always requested, and verified when
+//     the server answers with it. --require-mutual refuses a response whose
+//     server did not prove its identity that way.
 //   - Redirects are not followed; a 3xx response is printed with its Location.
 //   - Plain http:// URLs are refused unless --allow-http is given.
 //   - --insecure turns off TLS certificate verification, which is the only
@@ -46,6 +50,7 @@ func main() {
 	noAuthTest := flag.Bool("no-auth-test",   false, "Send request with no credentials to verify the server rejects it")
 	allowHTTP  := flag.Bool("allow-http",     false, "Send credentials over plain http:// (they are exposed to anyone on the network path)")
 	ntlmFallback := flag.Bool("ntlm-fallback", false, "Also offer NTLM when the server rejects Kerberos with a bare 401 (the server, or anyone impersonating it, then receives an NTLM exchange for this account)")
+	requireMutual := flag.Bool("require-mutual", false, "Refuse the response unless the server proves its identity with Kerberos mutual authentication (cannot be combined with --ntlm-fallback)")
 	flag.Parse()
 
 	if *target == "" {
@@ -57,6 +62,9 @@ func main() {
 	}
 	if *spn == "" {
 		*spn = "HTTP/" + u.Hostname()
+	}
+	if *requireMutual && *ntlmFallback {
+		log.Fatal("--require-mutual and --ntlm-fallback cannot be combined: NTLM never authenticates the server")
 	}
 
 	if *insecure && !*noAuthTest {
@@ -84,6 +92,9 @@ func main() {
 		// it is only enabled on request.
 		if *ntlmFallback {
 			opts = append(opts, gwim.WithNTLMFallback())
+		}
+		if *requireMutual {
+			opts = append(opts, gwim.WithClientRequireMutualAuth())
 		}
 		if u.Scheme != "https" {
 			if !*allowHTTP {

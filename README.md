@@ -351,7 +351,7 @@ if err := conn.GSSAPIBind(client, "ldap/dc01.corp.local", ""); err != nil {
 
 Authenticate requests *to* another service as the calling process's own Windows identity — for a service, the account it runs under. No keytab, no stored password, and no user impersonation.
 
-- `NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.RoundTripper, io.Closer, error)` — Kerberos (SPNEGO) against `spn`, e.g. `HTTP/api.example.local`. Handles multi-leg negotiation. If the server returns a mutual authentication token it is verified and a failure aborts the request; a response without one is accepted, so the server's identity rests on TLS certificate validation — do not disable it. Pass `WithNTLMFallback` to also attempt NTLM-within-SPNEGO when the server rejects Kerberos with a bare 401, matching browser behaviour.
+- `NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.RoundTripper, io.Closer, error)` — Kerberos (SPNEGO) against `spn`, e.g. `HTTP/api.example.local`. Handles multi-leg negotiation. Every handshake requests Kerberos mutual authentication. If the server returns a mutual authentication token it is verified and a failure aborts the request; a response without one is accepted, so the server's identity rests on TLS certificate validation — do not disable it. Pass `WithClientRequireMutualAuth` to refuse such responses instead. Pass `WithNTLMFallback` to also attempt NTLM-within-SPNEGO when the server rejects Kerberos with a bare 401, matching browser behaviour.
 
 Credentials are acquired up front so a misconfigured account fails at startup rather than on the first request; call `Close()` on the returned `io.Closer` on shutdown.
 
@@ -361,6 +361,7 @@ Credentials are acquired up front so a misconfigured account fails at startup ra
 | `WithNTLMFallback()` | Fall back to NTLM-within-SPNEGO when the server rejects Kerberos with a bare 401; also switches the default base transport to one that pins connections and disables HTTP/2 |
 | `WithClientAllowedHosts(hosts ...string)` | Hosts (without port) that may receive credentials, replacing the default of the host named in the SPN |
 | `WithClientAllowInsecureHTTP()` | Also authenticate over plain `http://`. Local testing only: tokens are exposed to anyone on the network path |
+| `WithClientRequireMutualAuth()` | Refuse any response from a server that did not prove its identity with Kerberos mutual authentication (no final token, or Negotiate settled on NTLM). Cannot be combined with `WithNTLMFallback` |
 
 **Where credentials go.** The transport only authenticates requests to the host named in the SPN, and only over `https://`. Anything else — a redirect to another host, or an `http://` URL — is still sent, but with no credentials, so a redirect cannot carry the service account's identity to a host you did not name. If your URL's host differs from the SPN's (an alias, a CNAME, an IP address), list it with `WithClientAllowedHosts`. An SPN with no host part (not of the form `class/host`) is rejected unless `WithClientAllowedHosts` is given.
 

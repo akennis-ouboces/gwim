@@ -48,6 +48,11 @@ func tokenKind(token []byte) string {
 	if token[0] == 0x60 {
 		return fmt.Sprintf("SPNEGO(%d bytes)", len(token))
 	}
+	if token[0] == 0xa1 {
+		// A SPNEGO NegTokenResp, the server's reply; the final one carries
+		// the Kerberos AP-REP when mutual authentication is in use.
+		return fmt.Sprintf("SPNEGO-resp(%d bytes)", len(token))
+	}
 	return fmt.Sprintf("unknown(0x%02x, %d bytes)", token[0], len(token))
 }
 
@@ -70,6 +75,23 @@ type clientSecurityContext interface {
 	// not the absence of an error, is what proves the server's identity.
 	Update(token []byte) (done bool, next []byte, err error)
 	Release() error
+}
+
+// clientContextFlags are the SSPI request flags for the Negotiate client
+// contexts. ISC_REQ_MUTUAL_AUTH asks Kerberos to have the server prove its
+// identity with an AP-REP in the final token. NTLM cannot do that, so a
+// Negotiate exchange that settles on NTLM completes without it, and the
+// context then does not report mutual authentication.
+const clientContextFlags = sspi.ISC_REQ_CONNECTION | sspi.ISC_REQ_MUTUAL_AUTH
+
+// iscRetMutualAuth is ISC_RET_MUTUAL_AUTH, the context attribute that reports
+// the server proved its identity. The sspi package does not define it.
+const iscRetMutualAuth = 0x00000002
+
+// mutualAuthReporter is a clientSecurityContext that can say whether its
+// completed context established mutual authentication.
+type mutualAuthReporter interface {
+	MutualAuthenticated() bool
 }
 
 // clientSecurityProvider starts one handshake and names the HTTP
@@ -95,7 +117,7 @@ func (p *spnegoProvider) NewContext() (clientSecurityContext, []byte, error) {
 // before channel binding existed.
 func (p *spnegoProvider) NewBoundContext(cbt []byte) (clientSecurityContext, []byte, error) {
 	if len(cbt) == 0 {
-		cc, token, err := spnego.NewClientContext(p.creds, p.spn)
+		cc, token, err := spnego.NewClientContextWithFlags(p.creds, p.spn, clientContextFlags)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -120,6 +142,12 @@ type spnegoContext struct {
 
 func (c *spnegoContext) Update(token []byte) (bool, []byte, error) {
 	return c.ClientContext.Update(token)
+}
+
+// MutualAuthenticated reports whether the context established mutual
+// authentication. It is meaningful only once Update has reported completion.
+func (c *spnegoContext) MutualAuthenticated() bool {
+	return c.ClientContext.VerifySelectiveFlags(iscRetMutualAuth) == nil
 }
 
 // --- SPNEGO (Kerberos) with channel binding token (CBT) ---
@@ -150,7 +178,7 @@ func newSpnegoCBTContext(creds *sspi.Credentials, spn string, cbt []byte) (*spne
 	if err != nil {
 		return nil, nil, err
 	}
-	c := &spnegoCBTContext{sctxt: sspi.NewClientContext(creds, sspi.ISC_REQ_CONNECTION), target: target, cbt: cbt}
+	c := &spnegoCBTContext{sctxt: sspi.NewClientContext(creds, clientContextFlags), target: target, cbt: cbt}
 	done, token, err := c.step(nil)
 	if err == nil {
 		err = checkNegotiateStep(done, len(token), true)
@@ -226,6 +254,12 @@ func (c *spnegoCBTContext) step(token []byte) (done bool, out []byte, err error)
 		return false, nil, err
 	}
 	return done, out, nil
+}
+
+// MutualAuthenticated reports whether the context established mutual
+// authentication. It is meaningful only once Update has reported completion.
+func (c *spnegoCBTContext) MutualAuthenticated() bool {
+	return c.sctxt.EstablishedFlags&iscRetMutualAuth != 0
 }
 
 func (c *spnegoCBTContext) Release() error {
@@ -433,8 +467,13 @@ type ClientTransport struct {
 	fallbackProvider clientSecurityProvider
 	target           string // SPN for errors
 	verifyMutual     bool
-	serialize        bool
-	mu               sync.Mutex
+	// requireMutual rejects a response unless the server proved its
+	// identity: the final response must carry a token that completes the
+	// context with mutual authentication established. It never applies to
+	// the NTLM fallback, which cannot provide it, so the two are exclusive.
+	requireMutual bool
+	serialize     bool
+	mu            sync.Mutex
 
 	// bindConn says base reports, through httptrace, the connection each
 	// request goes out on before the request is written. The first token of
@@ -471,6 +510,10 @@ type ClientConfig struct {
 	AllowedHosts []string
 	// AllowInsecureHTTP permits authenticating over plain http://.
 	AllowInsecureHTTP bool
+	// RequireMutualAuth rejects any authenticated response whose server did
+	// not prove its identity through Kerberos mutual authentication. It
+	// cannot be combined with NTLMFallback.
+	RequireMutualAuth bool
 }
 
 // spnHost returns the lower-cased host component of an SPN such as
@@ -551,6 +594,11 @@ func NewNegotiateTransport(spn string, cfg ClientConfig) (*ClientTransport, erro
 	// allow-list here would let any redirect target receive them.
 	contract.Invariant(len(allowedHosts) > 0, "outbound credentials would be sent to any host")
 	ntlmFallback, base := cfg.NTLMFallback, cfg.Base
+	// Checked before acquiring credentials, so this error path has nothing
+	// to release.
+	if cfg.RequireMutualAuth && ntlmFallback {
+		return nil, errors.New("gwim: requiring mutual authentication cannot be combined with NTLM fallback: NTLM never authenticates the server")
+	}
 	creds, err := spnego.AcquireCurrentUserCredentials()
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire credentials for outbound Negotiate: %w", err)
@@ -560,14 +608,15 @@ func NewNegotiateTransport(spn string, cfg ClientConfig) (*ClientTransport, erro
 	}
 	_, bindConn := base.(*http.Transport)
 	ct := &ClientTransport{
-		base:         base,
-		creds:        creds,
-		provider:     &spnegoProvider{creds: creds, spn: spn},
-		target:       spn,
-		verifyMutual: true,
-		bindConn:     bindConn,
-		allowedHosts: allowedHosts,
-		allowHTTP:    cfg.AllowInsecureHTTP,
+		base:          base,
+		creds:         creds,
+		provider:      &spnegoProvider{creds: creds, spn: spn},
+		target:        spn,
+		verifyMutual:  true,
+		requireMutual: cfg.RequireMutualAuth,
+		bindConn:      bindConn,
+		allowedHosts:  allowedHosts,
+		allowHTTP:     cfg.AllowInsecureHTTP,
 	}
 	if ntlmFallback {
 		ntlmCreds, err := ntlm.AcquireCurrentUserCredentials()
@@ -604,6 +653,8 @@ func (t *ClientTransport) checkInvariant() {
 	contract.Invariant(fallback == (t.fallbackCreds != nil) && fallback == (t.capture != nil) &&
 		fallback == (t.plainBase != nil) && fallback == t.serialize,
 		"transport fallback state is only partly configured")
+	contract.Invariant(!(t.requireMutual && fallback), "transport requires mutual authentication but falls back to NTLM")
+	contract.Invariant(!t.requireMutual || t.verifyMutual, "transport requires mutual authentication without verifying it")
 }
 
 // Close releases the Windows SSPI credentials held by the transport.
@@ -741,20 +792,10 @@ func (t *ClientTransport) handshake(req *http.Request, provider clientSecurityPr
 		debugf("handshake(%s): leg %d server token %s", scheme, leg, tokenKind(serverToken))
 
 		if resp.StatusCode != http.StatusUnauthorized {
-			// The exchange is over. When SPNEGO includes a mutual
-			// authentication token, feeding it to the context proves the
-			// server holds the SPN's key - but only if the context then
-			// reports itself complete. An error, or a step that leaves the
-			// context still wanting another round, means the response cannot
-			// be trusted and must not reach the caller. A response that
-			// carries no token is accepted as it is, so the server's identity
-			// then rests on TLS certificate validation alone.
-			if verifyMutual && len(serverToken) > 0 {
-				done, _, err := secCtx.Update(serverToken)
-				if err == nil && !done {
-					err = errors.New("the server's final token did not complete the security context")
-				}
-				if err != nil {
+			// The exchange is over. An error from verifyFinalToken means the
+			// response cannot be trusted and must not reach the caller.
+			if verifyMutual {
+				if err := t.verifyFinalToken(secCtx, serverToken); err != nil {
 					drainAndClose(resp)
 					return nil, fmt.Errorf("mutual authentication with %q failed: %w", t.target, err)
 				}
@@ -787,6 +828,50 @@ func (t *ClientTransport) handshake(req *http.Request, provider clientSecurityPr
 
 	closeBody(req)
 	return nil, fmt.Errorf("%s handshake with %q did not complete within %d legs", scheme, t.target, maxClientAuthLegs)
+}
+
+// verifyFinalToken checks the token on the response that ended the exchange.
+// When SPNEGO includes a mutual authentication token, feeding it to the
+// context proves the server holds the SPN's key - but only if the context
+// then reports itself complete. A step that errors, or leaves the context
+// still wanting another round, fails.
+//
+// Without requireMutual a response that carries no token is accepted as it
+// is, and so is a completed context that did not establish mutual
+// authentication (Negotiate settled on NTLM): the server's identity then
+// rests on TLS certificate validation alone. With requireMutual both fail.
+func (t *ClientTransport) verifyFinalToken(secCtx clientSecurityContext, serverToken []byte) error {
+	if len(serverToken) == 0 {
+		if t.requireMutual {
+			debugf("mutual auth: REJECTED - the final response carried no server token (required)")
+			return errors.New("the server sent no mutual authentication token")
+		}
+		debugf("mutual auth: not performed - the final response carried no server token; the server's identity rests on TLS alone")
+		return nil
+	}
+	debugf("mutual auth: verifying the server's final token %s", tokenKind(serverToken))
+	done, _, err := secCtx.Update(serverToken)
+	if err != nil {
+		debugf("mutual auth: REJECTED - the security package refused the server's token: %v", err)
+		return err
+	}
+	if !done {
+		debugf("mutual auth: REJECTED - the server's token left the security context incomplete")
+		return errors.New("the server's final token did not complete the security context")
+	}
+	r, ok := secCtx.(mutualAuthReporter)
+	mutual := ok && r.MutualAuthenticated()
+	debugf("mutual auth: security context complete; ISC_RET_MUTUAL_AUTH established=%v (required=%v)", mutual, t.requireMutual)
+	if t.requireMutual && !mutual {
+		debugf("mutual auth: REJECTED - the context completed without mutual authentication (Negotiate likely settled on NTLM)")
+		return errors.New("the security context completed without mutual authentication")
+	}
+	if mutual {
+		debugf("mutual auth: VERIFIED - the server proved it holds the key for %q", t.target)
+	} else {
+		debugf("mutual auth: not established - the server's identity rests on TLS alone")
+	}
+	return nil
 }
 
 // sendBoundFirstLeg sends the first leg of a handshake with its token bound

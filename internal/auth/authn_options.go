@@ -20,7 +20,9 @@ type ServerAuthOptions struct {
 	// MaxPendingHandshakes caps the handshakes a middleware keeps between
 	// legs - every NTLM login, and a Negotiate exchange SSPI does not finish
 	// in one leg. Once the cap is reached a new one is refused through
-	// OnAuthFailed with ErrTooManyHandshakes. Zero means
+	// OnAuthFailed with ErrTooManyHandshakes. The cap does not count the
+	// context a request holds while SSPI processes its token, which is
+	// released or kept before the request returns. Zero means
 	// DefaultMaxPendingHandshakes; a negative value is invalid.
 	MaxPendingHandshakes int
 }

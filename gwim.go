@@ -279,8 +279,12 @@ func WithAllowedDomains(domains ...string) SSPIOption {
 // the cap bounds what unauthenticated clients can make the server hold. Once
 // it is reached, a login that needs a second leg is refused through
 // AuthErrorHandlers.OnAuthFailed with ErrTooManyHandshakes until others
-// finish, expire (after a minute) or their connections close. n must be
-// positive.
+// finish, expire (after a minute) or their connections close. The cap does
+// not count the context a request holds while Windows processes its token:
+// that context is released, or kept under the cap, before the request is
+// answered. A login that finishes in one leg is never refused by the cap,
+// so the number of requests served at once, which the cap does not limit,
+// bounds those contexts. n must be positive.
 func WithMaxPendingHandshakes(n int) SSPIOption {
 	return func(c *sspiConfig) {
 		c.maxPending = n

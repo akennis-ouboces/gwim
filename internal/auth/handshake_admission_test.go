@@ -25,13 +25,22 @@ import (
 // "fail" fails it, anything else asks for another leg.
 type rigContext struct {
 	releases atomic.Int32
+	rg       *rig
 }
 
 func (c *rigContext) Release() error { c.releases.Add(1); return nil }
 
+// updating runs the rig's onUpdate, if a test set one, inside Update.
+func (c *rigContext) updating(token string) {
+	if c.rg.onUpdate != nil {
+		c.rg.onUpdate(token)
+	}
+}
+
 type rigKerberosContext struct{ *rigContext }
 
 func (c rigKerberosContext) Update(token, _ []byte) (bool, []byte, error) {
+	c.updating(string(token))
 	switch string(token) {
 	case "done":
 		return true, []byte("mutual"), nil
@@ -47,7 +56,9 @@ type rigNtlmContext struct{ *rigContext }
 
 func (c rigNtlmContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
 	in := inDesc.Buffers
-	switch string(unsafe.Slice(in.Buffer, in.BufferSize)) {
+	token := string(unsafe.Slice(in.Buffer, in.BufferSize))
+	c.updating(token)
+	switch token {
 	case "done":
 		outDesc.Buffers.BufferSize = 0
 		return sspi.SEC_E_OK
@@ -65,6 +76,9 @@ type rig struct {
 	sessions *cache.Cache
 	h        http.Handler
 	request  func(connID uint64, token string) *http.Request
+	// onUpdate, if set before any request, runs inside every context's
+	// Update with the client's token, so a test can hold requests there.
+	onUpdate func(token string)
 
 	mu       sync.Mutex
 	ctxs     []*rigContext
@@ -72,7 +86,7 @@ type rig struct {
 }
 
 func (rg *rig) newContext() *rigContext {
-	c := &rigContext{}
+	c := &rigContext{rg: rg}
 	rg.mu.Lock()
 	rg.ctxs = append(rg.ctxs, c)
 	rg.mu.Unlock()
@@ -104,7 +118,13 @@ func (rg *rig) handlers() AuthErrorHandlers {
 
 func newRig(t *testing.T, kerberos bool, max int) *rig {
 	t.Helper()
-	rg := &rig{sessions: cache.New(time.Hour, time.Hour), failures: map[uint64]error{}}
+	return newRigWithCache(t, kerberos, max, cache.New(time.Hour, time.Hour))
+}
+
+// newRigWithCache is newRig keeping its handshakes in sessions.
+func newRigWithCache(t *testing.T, kerberos bool, max int, sessions *cache.Cache) *rig {
+	t.Helper()
+	rg := &rig{sessions: sessions, failures: map[uint64]error{}}
 	o := ServerAuthOptions{MaxPendingHandshakes: max}
 	ok := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 	if kerberos {

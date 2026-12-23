@@ -235,8 +235,8 @@ func TestPendingHandshakes_ConcurrentLimitIsExact(t *testing.T) {
 	}
 }
 
-// fakePending is a session for pendingHandshakes on its own; the cache's
-// eviction callback releases it.
+// fakePending is a session for pendingHandshakes on its own; the eviction
+// callback newPendingHandshakes installs releases it.
 type fakePending struct {
 	released atomic.Bool
 	releases atomic.Int32
@@ -248,10 +248,10 @@ func (s *fakePending) release() {
 	s.released.Store(true)
 }
 
+// newFakePendingCache is a cache for fakePending sessions with no janitor: a
+// test evicts by hand. newPendingHandshakes installs its eviction callback.
 func newFakePendingCache(expiry time.Duration) *cache.Cache {
-	c := cache.New(expiry, 0) // no janitor: a test evicts by hand
-	c.OnEvicted(func(_ string, v interface{}) { v.(*fakePending).release() })
-	return c
+	return cache.New(expiry, 0)
 }
 
 // While handshakes are kept and dropped from many goroutines at once, the
@@ -312,6 +312,9 @@ func TestPendingHandshakes_LimitHoldsUnderChurn(t *testing.T) {
 
 	if got := peak.Load(); got > max {
 		t.Fatalf("the cache held %d handshakes at once, cap is %d", got, max)
+	}
+	if n := p.count(); n != 0 {
+		t.Errorf("%d slots still taken with nothing kept", n)
 	}
 	if kept.Load() == 0 {
 		t.Fatal("no handshake was ever kept")
@@ -425,8 +428,10 @@ func TestPendingHandshakes_KeptAfterCloseIsDropped(t *testing.T) {
 }
 
 // An entry that has expired but not yet been evicted is released when a new
-// handshake takes its key, not overwritten with its context leaked; a
-// handshake that itself expired before its next leg is refused.
+// handshake takes its key, not overwritten with its context leaked; with the
+// cap reached, it is evicted to make room for a new handshake on another key
+// rather than holding its slot until the janitor runs; and a handshake that
+// itself expired before its next leg is refused.
 func TestPendingHandshakes_Expiry(t *testing.T) {
 	c := newFakePendingCache(time.Millisecond)
 	p := newPendingHandshakes(c, ServerAuthOptions{MaxPendingHandshakes: 1})
@@ -437,13 +442,6 @@ func TestPendingHandshakes_Expiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Millisecond)
-	// The expired entry still holds its context, so it still counts.
-	if err := p.keep(r, "K2", &fakePending{}); !errors.Is(err, ErrTooManyHandshakes) {
-		t.Fatalf("a new key while an expired entry is unevicted: %v, want ErrTooManyHandshakes", err)
-	}
-	if old.releases.Load() != 0 {
-		t.Fatal("another key's admission released the expired entry")
-	}
 	// Same key: the expired one is evicted and released, the new one kept.
 	fresh := &fakePending{}
 	if err := p.keep(r, "K1", fresh); err != nil {
@@ -454,13 +452,103 @@ func TestPendingHandshakes_Expiry(t *testing.T) {
 			old.releases.Load(), fresh.releases.Load(), c.ItemCount())
 	}
 
+	// Another key, cap reached: the expired entry makes way.
+	time.Sleep(5 * time.Millisecond)
+	other := &fakePending{}
+	if err := p.keep(r, "K2", other); err != nil {
+		t.Fatalf("a new key while an expired entry fills the cap: %v, want it kept", err)
+	}
+	if fresh.releases.Load() != 1 || p.count() != 1 || c.ItemCount() != 1 {
+		t.Fatalf("expired entry released %d times, %d slots, %d kept; want 1, 1, 1",
+			fresh.releases.Load(), p.count(), c.ItemCount())
+	}
+
 	// Continuing a handshake that expired: refused, released once, no slot.
 	time.Sleep(5 * time.Millisecond)
-	if err := p.keep(r, "K1", fresh); !errors.Is(err, errHandshakeDropped) {
+	if err := p.keep(r, "K2", other); !errors.Is(err, errHandshakeDropped) {
 		t.Fatalf("continuing an expired handshake: %v, want errHandshakeDropped", err)
 	}
-	if fresh.releases.Load() != 1 || c.ItemCount() != 0 {
-		t.Fatalf("expired handshake released %d times with %d kept; want once and 0", fresh.releases.Load(), c.ItemCount())
+	if other.releases.Load() != 1 || c.ItemCount() != 0 || p.count() != 0 {
+		t.Fatalf("expired handshake released %d times with %d kept; want once and 0", other.releases.Load(), c.ItemCount())
+	}
+}
+
+// With the cap reached, a new handshake evicts the least recently kept one
+// once that has waited staleAfter for its next leg, and is refused while
+// every kept handshake is fresher.
+func TestPendingHandshakes_EvictsStale(t *testing.T) {
+	c := newFakePendingCache(time.Hour)
+	p := newPendingHandshakes(c, ServerAuthOptions{MaxPendingHandshakes: 2})
+	p.staleAfter = 20 * time.Millisecond
+	r := httptest.NewRequest("GET", "/", nil)
+
+	a, b := &fakePending{}, &fakePending{}
+	if err := p.keep(r, "K1", a); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.keep(r, "K2", b); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.keep(r, "K3", &fakePending{}); !errors.Is(err, ErrTooManyHandshakes) {
+		t.Fatalf("a new handshake with every slot fresh: %v, want ErrTooManyHandshakes", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	// a goes on to its next leg, so b is now the least recently kept.
+	if err := p.keep(r, "K1", a); err != nil {
+		t.Fatalf("continuing a: %v", err)
+	}
+	if err := p.keep(r, "K3", &fakePending{}); err != nil {
+		t.Fatalf("a new handshake with a stale one kept: %v, want it kept", err)
+	}
+	if b.releases.Load() != 1 || a.releases.Load() != 0 || p.count() != 2 || c.ItemCount() != 2 {
+		t.Fatalf("b released %d, a released %d, %d slots, %d kept; want 1, 0, 2, 2",
+			b.releases.Load(), a.releases.Load(), p.count(), c.ItemCount())
+	}
+}
+
+// blockingPending is a session whose release waits for the test, so a test
+// can look at the cap while an eviction is under way.
+type blockingPending struct {
+	fakePending
+	entered, proceed chan struct{}
+}
+
+func (s *blockingPending) release() {
+	close(s.entered)
+	<-s.proceed
+	s.fakePending.release()
+}
+
+// A slot is given back only once its context has been released: while an
+// eviction is under way its slot still counts, and the session being evicted
+// cannot be kept again.
+func TestPendingHandshakes_SlotHeldUntilReleased(t *testing.T) {
+	c := cache.New(time.Hour, 0)
+	p := newPendingHandshakes(c, ServerAuthOptions{MaxPendingHandshakes: 1})
+	r := httptest.NewRequest("GET", "/", nil)
+	s := &blockingPending{entered: make(chan struct{}), proceed: make(chan struct{})}
+	if err := p.keep(r, "K1", s); err != nil {
+		t.Fatal(err)
+	}
+	evicted := make(chan struct{})
+	go func() {
+		defer close(evicted)
+		c.Delete("K1") // as the janitor or a closing connection would
+	}()
+	<-s.entered
+	if err := p.keep(r, "K2", &fakePending{}); !errors.Is(err, ErrTooManyHandshakes) {
+		t.Errorf("a new handshake while the only slot's context is still live: %v, want ErrTooManyHandshakes", err)
+	}
+	if err := p.keep(r, "K1", s); !errors.Is(err, errHandshakeDropped) {
+		t.Errorf("keeping a session that is being evicted: %v, want errHandshakeDropped", err)
+	}
+	close(s.proceed)
+	<-evicted
+	if n := p.count(); n != 0 || c.ItemCount() != 0 {
+		t.Fatalf("%d slots, %d kept after the eviction; want 0 and 0", n, c.ItemCount())
+	}
+	if err := p.keep(r, "K2", &fakePending{}); err != nil {
+		t.Errorf("the slot was not given back: %v", err)
 	}
 }
 

@@ -19,8 +19,10 @@ type ServerAuthOptions struct {
 	ChannelBinding ChannelBindingMode
 	// MaxPendingHandshakes caps the handshakes a middleware keeps between
 	// legs - every NTLM login, and a Negotiate exchange SSPI does not finish
-	// in one leg. Once the cap is reached a new one is refused through
-	// OnAuthFailed with ErrTooManyHandshakes. The cap does not count the
+	// in one leg. Once the cap is reached a new one evicts the least
+	// recently kept if that has expired or waited staleHandshakeAge for its
+	// next leg, and is otherwise refused through OnAuthFailed with
+	// ErrTooManyHandshakes. The cap does not count the
 	// context a request holds while SSPI processes its token, which is
 	// released or kept before the request returns. Zero means
 	// DefaultMaxPendingHandshakes; a negative value is invalid.
@@ -33,7 +35,7 @@ const DefaultMaxPendingHandshakes = 10000
 
 // ErrTooManyHandshakes is the error OnAuthFailed receives when a handshake
 // would need a second leg but the middleware already holds
-// MaxPendingHandshakes of them.
+// MaxPendingHandshakes of them, none stale.
 var ErrTooManyHandshakes = errors.New("gwim: too many authentication handshakes in progress")
 
 // maxPendingHandshakes is MaxPendingHandshakes with the default applied.

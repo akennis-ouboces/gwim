@@ -19,7 +19,10 @@ type AuthErrorHandlers struct {
 	OnUnauthorized AuthErrorHandler
 	// OnInvalidToken is called when the base64 token provided by the client is malformed.
 	OnInvalidToken AuthErrorHandler
-	// OnAuthFailed is called when an error occurs during the SSPI/GSAPI token exchange.
+	// OnAuthFailed is called when an error occurs during the SSPI/GSAPI token exchange,
+	// and when a handshake that needs another leg cannot be kept because the cap on
+	// pending handshakes is reached; err then wraps ErrTooManyHandshakes, which a
+	// handler may answer with 503 Service Unavailable instead of the default 401.
 	OnAuthFailed AuthErrorHandler
 	// OnIdentityError is called when the username cannot be retrieved after successful authentication.
 	OnIdentityError AuthErrorHandler

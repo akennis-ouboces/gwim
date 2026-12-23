@@ -5,12 +5,14 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,8 +169,20 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 	defer clientCreds.Release()
 	cert := testCert(t, x509.ECDSAWithSHA256)
 
-	run := func(t *testing.T, wantPackage string) (status int, legs int32, user string, err error) {
+	// result is what one run saw: the response, how many requests carried
+	// a token, whether the first token was a raw NTLM message rather than
+	// SPNEGO, and the first error the middleware refused with.
+	type result struct {
+		status  int
+		legs    int32
+		user    string
+		rawNTLM bool
+		refusal error
+	}
+	run := func(t *testing.T, wantPackage string) (result, error) {
 		var n atomic.Int32
+		var mu sync.Mutex
+		var res result
 		// Report why the middleware refused, so a failure says more than
 		// its status.
 		handlers := DefaultAuthErrorHandlers()
@@ -176,6 +190,11 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 			inner := *f
 			*f = func(w http.ResponseWriter, r *http.Request, err error) {
 				t.Logf("middleware refused: %v", err)
+				mu.Lock()
+				if res.refusal == nil {
+					res.refusal = err
+				}
+				mu.Unlock()
 				inner(w, r, err)
 			}
 		}
@@ -186,19 +205,28 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 			w.Header().Set("X-User", d+`\`+u)
 		}))
 		counting := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get(authorization) != "" {
-				n.Add(1)
+			if h := r.Header.Get(authorization); h != "" {
+				if n.Add(1) == 1 && strings.HasPrefix(h, negotiateSpc) {
+					tok, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(negotiateSpc):]))
+					mu.Lock()
+					res.rawNTLM = bytes.HasPrefix(tok, ntlmSignature)
+					mu.Unlock()
+				}
 			}
 			inner.ServeHTTP(w, r)
 		})
 		url, tr := bindingServer(t, cert, true, true, counting)
 		ct := &ClientTransport{base: tr, provider: &spnegoProvider{creds: clientCreds, spn: "HTTP/127.0.0.1"}, target: "HTTP/127.0.0.1", verifyMutual: true, bindConn: true}
 		resp, err := (&http.Client{Transport: ct}).Get(url)
+		mu.Lock()
+		defer mu.Unlock()
+		res.legs = n.Load()
 		if err != nil {
-			return 0, n.Load(), "", err
+			return res, err
 		}
 		resp.Body.Close()
-		return resp.StatusCode, n.Load(), resp.Header.Get("X-User"), nil
+		res.status, res.user = resp.StatusCode, resp.Header.Get("X-User")
+		return res, nil
 	}
 
 	// Find out what the loopback negotiates by accepting anything once.
@@ -208,28 +236,37 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 	}
 
 	t.Run("AcceptedPackage", func(t *testing.T) {
-		status, legs, user, err := run(t, pkg)
+		res, err := run(t, pkg)
 		if err != nil {
 			t.Fatalf("request failed: %v", err)
 		}
-		if status != http.StatusOK || user == `\` || user == "" {
-			t.Fatalf("status %d, user %q; want 200 with an identity", status, user)
+		if res.status != http.StatusOK || res.user == `\` || res.user == "" {
+			t.Fatalf("status %d, user %q; want 200 with an identity", res.status, res.user)
 		}
-		if legs < 2 {
-			t.Errorf("%d authenticated legs, want the multi-leg handshake", legs)
+		if res.legs < 2 {
+			t.Errorf("%d authenticated legs, want the multi-leg handshake", res.legs)
 		}
 	})
 	t.Run("KerberosRequired", func(t *testing.T) {
-		status, legs, _, err := run(t, kerberosPackage)
-		if err == nil && status != http.StatusUnauthorized {
-			t.Fatalf("status %d, want 401 for a %s handshake", status, pkg)
+		res, err := run(t, kerberosPackage)
+		if err == nil && res.status != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401 for a %s handshake", res.status, pkg)
+		}
+		if res.refusal == nil {
+			t.Fatal("refused without OnAuthFailed")
 		}
 		// Where it is refused depends on how the client wraps NTLM: a raw
 		// NTLM first token is refused at once, before SSPI keeps a
-		// context for it; NTLM inside SPNEGO is refused by the package
-		// check once the handshake completes.
-		if legs < 1 {
-			t.Errorf("%d authenticated legs, want at least one", legs)
+		// context for it; NTLM inside SPNEGO goes through SSPI and is
+		// refused by the package check once the handshake completes.
+		if res.rawNTLM {
+			if res.legs != 1 || !strings.Contains(res.refusal.Error(), "raw NTLM token") {
+				t.Errorf("raw NTLM first token: %d legs, refused with %v; want the raw-NTLM refusal at leg 1", res.legs, res.refusal)
+			}
+		} else {
+			if res.legs < 2 || !strings.Contains(res.refusal.Error(), "not "+kerberosPackage) {
+				t.Errorf("SPNEGO first token: %d legs, refused with %v; want the package check after the multi-leg handshake", res.legs, res.refusal)
+			}
 		}
 	})
 }

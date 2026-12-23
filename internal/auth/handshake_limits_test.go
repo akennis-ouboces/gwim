@@ -8,13 +8,16 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/alexbrainman/sspi"
 	"github.com/patrickmn/go-cache"
 )
@@ -176,6 +179,10 @@ func TestKerberosAuthn_ReleasesHandshakeOnConnectionClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Read the body before closing it: closing it unread makes the
+	// Transport discard the connection instead of keeping it idle, and the
+	// close below would test nothing.
+	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized || sessions.ItemCount() != 1 {
 		t.Fatalf("status %d with %d handshakes kept; want 401 with one kept", resp.StatusCode, sessions.ItemCount())
@@ -184,7 +191,7 @@ func TestKerberosAuthn_ReleasesHandshakeOnConnectionClose(t *testing.T) {
 	select {
 	case <-ctx.released:
 		t.Fatal("the context was released while its connection was still open")
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	tr.CloseIdleConnections()
@@ -219,9 +226,12 @@ func TestConfigureServer_KeepsConnState(t *testing.T) {
 func TestConnCloser(t *testing.T) {
 	var c connCloser
 	var ran []string
-	c.onClose("a", func() { ran = append(ran, "a1") })
-	c.onClose("a", func() { ran = append(ran, "a2") }) // replaces a1
-	c.onClose("b", func() { ran = append(ran, "b") })
+	c.onClose("a", 1, func() { ran = append(ran, "a1") })
+	c.onClose("a", 2, func() { ran = append(ran, "a2") }) // replaces a1
+	c.onClose("b", 1, func() { ran = append(ran, "b") })
+	c.onClose("x", 1, func() { ran = append(ran, "x") })
+	c.cancel("a", 1) // not a2's owner: no effect
+	c.cancel("x", 1)
 	c.close()
 	if len(ran) != 2 || !(ran[0] == "a2" || ran[1] == "a2") {
 		t.Fatalf("close ran %v, want a2 and b once each", ran)
@@ -230,7 +240,7 @@ func TestConnCloser(t *testing.T) {
 	if len(ran) != 2 {
 		t.Fatalf("a second close ran cleanups again: %v", ran)
 	}
-	c.onClose("c", func() { ran = append(ran, "c") })
+	c.onClose("c", 1, func() { ran = append(ran, "c") })
 	if len(ran) != 3 || ran[2] != "c" {
 		t.Errorf("a cleanup registered after close did not run at once: %v", ran)
 	}
@@ -242,5 +252,246 @@ func TestServerAuthOptions_ValidateMaxPendingHandshakes(t *testing.T) {
 	}
 	if got := (ServerAuthOptions{}).maxPendingHandshakes(); got != DefaultMaxPendingHandshakes {
 		t.Errorf("zero cap means %d, want DefaultMaxPendingHandshakes", got)
+	}
+}
+
+// serveOn sends a Negotiate token over tr and returns the status, reading the
+// body so that the connection goes back to tr's idle pool.
+func serveOn(t *testing.T, tr *http.Transport, url, token string) int {
+	t.Helper()
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set(authorization, negotiateSpc+base64.StdEncoding.EncodeToString([]byte(token)))
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// Connection IDs are unique across servers, not just within one.
+func TestConfigureServer_ConnIDsUniqueAcrossServers(t *testing.T) {
+	a, b := &http.Server{}, &http.Server{}
+	for _, srv := range []*http.Server{a, b} {
+		if err := ConfigureServer(srv, ChannelBindingOff); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	idA, _ := a.ConnContext(context.Background(), c1).Value(ContextKeyConnID).(uint64)
+	idB, _ := b.ConnContext(context.Background(), c2).Value(ContextKeyConnID).(uint64)
+	if idA == 0 || idA == idB {
+		t.Fatalf("first connections of two servers got IDs %d and %d, want distinct non-zero IDs", idA, idB)
+	}
+}
+
+// One middleware serving two servers: a handshake on one server is neither
+// continued by a client of the other nor dropped when the other's connection
+// closes.
+func TestKerberosAuthn_SharedAcrossServers(t *testing.T) {
+	kp := newContinuingKerberosProvider()
+	sessions := cache.New(time.Hour, time.Hour)
+	h := kerberosAuthn(nil, kp, sessions, kerberosPackage, DefaultAuthErrorHandlers(), ServerAuthOptions{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	start := func() *httptest.Server {
+		srv := httptest.NewUnstartedServer(h)
+		if err := ConfigureServer(srv.Config, ChannelBindingOff); err != nil {
+			t.Fatal(err)
+		}
+		srv.Start()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	srvA, srvB := start(), start()
+	trA, trB := &http.Transport{}, &http.Transport{}
+	defer trA.CloseIdleConnections()
+	defer trB.CloseIdleConnections()
+
+	if s := serveOn(t, trA, srvA.URL, "first"); s != http.StatusUnauthorized {
+		t.Fatalf("A first leg: status %d", s)
+	}
+	if s := serveOn(t, trB, srvB.URL, "first"); s != http.StatusUnauthorized {
+		t.Fatalf("B first leg: status %d", s)
+	}
+	if n := kp.starts.Load(); n != 2 || sessions.ItemCount() != 2 {
+		t.Fatalf("%d contexts started, %d kept; want 2 of each: B's token reached A's handshake", n, sessions.ItemCount())
+	}
+	ctxA, ctxB := <-kp.ctxs, <-kp.ctxs
+
+	trB.CloseIdleConnections()
+	select {
+	case <-ctxB.released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("B's context was not released after its connection closed")
+	}
+	select {
+	case <-ctxA.released:
+		t.Fatal("closing B's connection released A's handshake")
+	default:
+	}
+	if s := serveOn(t, trA, srvA.URL, "second"); s != http.StatusUnauthorized || kp.starts.Load() != 2 {
+		t.Fatalf("A second leg: status %d, %d contexts started; want A's own context continued", s, kp.starts.Load())
+	}
+}
+
+// trackedCount counts the connections in a server's tracked map.
+func trackedCount(m *sync.Map) int {
+	n := 0
+	m.Range(func(any, any) bool { n++; return true })
+	return n
+}
+
+// A connection is tracked only while it has a handshake kept, so a ConnState
+// hook that replaces gwim's leaves nothing behind once handshakes end.
+func TestConfigureServer_TracksOnlyConnectionsWithHandshakes(t *testing.T) {
+	srv := &http.Server{}
+	if err := ConfigureServer(srv, ChannelBindingOff); err != nil {
+		t.Fatal(err)
+	}
+	srv.ConnState = func(net.Conn, http.ConnState) {} // replaces gwim's hook, unchained
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	ctx := srv.ConnContext(context.Background(), c1)
+	closer := ctx.Value(ContextKeyConnCloser).(*connCloser)
+	if closer.tracked == nil {
+		t.Fatal("a pointer connection is not tracked")
+	}
+	if n := trackedCount(closer.tracked); n != 0 {
+		t.Fatalf("%d connections tracked before any handshake", n)
+	}
+
+	p := newPendingHandshakes(newFakePendingCache(time.Hour), ServerAuthOptions{MaxPendingHandshakes: 4})
+	r := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	for _, end := range []string{"completes", "expires"} {
+		s := &fakePending{}
+		if err := p.keep(r, "K1", s); err != nil {
+			t.Fatal(err)
+		}
+		if n := trackedCount(closer.tracked); n != 1 {
+			t.Fatalf("%d connections tracked with a handshake kept, want 1", n)
+		}
+		if end == "completes" {
+			p.sessions.Delete("K1")
+		} else {
+			p.sessions.Set("K1", s, time.Nanosecond) // as keep would, but expiring
+			time.Sleep(time.Millisecond)
+			p.sessions.DeleteExpired()
+		}
+		if n := trackedCount(closer.tracked); n != 0 || s.releases.Load() != 1 {
+			t.Fatalf("after the handshake %s: %d connections tracked, released %d times; want 0 and once", end, n, s.releases.Load())
+		}
+	}
+}
+
+type valueConn struct{ net.Conn }
+type unhashableConn struct {
+	net.Conn
+	b []byte
+}
+
+// A connection held by value, even one that cannot be hashed, neither panics
+// nor is tracked.
+func TestConfigureServer_ValueConnection(t *testing.T) {
+	srv := &http.Server{}
+	if err := ConfigureServer(srv, ChannelBindingOff); err != nil {
+		t.Fatal(err)
+	}
+	conn := valueConn{Conn: unhashableConn{}}
+	ctx := srv.ConnContext(context.Background(), conn)
+	closer := ctx.Value(ContextKeyConnCloser).(*connCloser)
+	if closer.tracked != nil {
+		t.Error("a connection held by value is tracked")
+	}
+	p := newPendingHandshakes(newFakePendingCache(time.Hour), ServerAuthOptions{})
+	if err := p.keep(httptest.NewRequest("GET", "/", nil).WithContext(ctx), "K1", &fakePending{}); err != nil {
+		t.Fatal(err)
+	}
+	srv.ConnState(conn, http.StateClosed)
+}
+
+// A raw NTLM token on a connection that has a Negotiate handshake kept drops
+// that handshake, as a failed leg does.
+func TestKerberosAuthn_RawNTLMDropsKeptHandshake(t *testing.T) {
+	kp := newContinuingKerberosProvider()
+	sessions := cache.New(time.Hour, time.Hour)
+	h := kerberosAuthn(nil, kp, sessions, kerberosPackage, DefaultAuthErrorHandlers(), ServerAuthOptions{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h.ServeHTTP(httptest.NewRecorder(), negotiateRequest("first", 1))
+	if sessions.ItemCount() != 1 {
+		t.Fatalf("%d handshakes kept, want 1", sessions.ItemCount())
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, negotiateRequest("NTLMSSP\x00\x01\x00\x00\x00", 1))
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("raw NTLM token: status %d, want 401", rr.Code)
+	}
+	if sessions.ItemCount() != 0 {
+		t.Errorf("%d handshakes still kept after the raw NTLM token", sessions.ItemCount())
+	}
+	select {
+	case <-(<-kp.ctxs).released:
+	default:
+		t.Error("the kept handshake's context was not released")
+	}
+}
+
+// A contract violation in one close cleanup is recovered and does not stop
+// the others; any other panic is raised again, after every cleanup has run.
+func TestConnCloser_CleanupPanics(t *testing.T) {
+	violate := func() { contract.Require(false, "a cleanup's contract") }
+
+	var c connCloser
+	var ran bool
+	c.onClose("bad", 1, violate)
+	c.onClose("good", 1, func() { ran = true })
+	c.close() // must not panic
+	if !ran {
+		t.Error("a cleanup after the violating one did not run")
+	}
+	c.onClose("late", 1, violate) // on a closed connection: runs at once, must not panic
+
+	var d connCloser
+	ran = false
+	d.onClose("bad", 1, func() { panic("foreign") })
+	d.onClose("good", 1, func() { ran = true })
+	func() {
+		defer func() {
+			if p := recover(); p != "foreign" {
+				t.Errorf("close raised %v, want the foreign panic", p)
+			}
+		}()
+		d.close()
+	}()
+	if !ran {
+		t.Error("a cleanup was skipped after a foreign panic")
+	}
+}
+
+// violatingPending is a session whose release breaks a contract.
+type violatingPending struct{ fakePending }
+
+func (s *violatingPending) release() {
+	s.fakePending.release()
+	contract.Require(false, "release of a broken session")
+}
+
+// A violation while releasing a handshake as its connection closes neither
+// panics nor keeps the slot.
+func TestPendingHandshakes_ReleaseViolationOnClose(t *testing.T) {
+	p := newPendingHandshakes(cache.New(time.Hour, 0), ServerAuthOptions{MaxPendingHandshakes: 1})
+	closer := &connCloser{}
+	r := httptest.NewRequest("GET", "/", nil)
+	r = r.WithContext(context.WithValue(r.Context(), ContextKeyConnCloser, closer))
+	if err := p.keep(r, "K1", &violatingPending{}); err != nil {
+		t.Fatal(err)
+	}
+	closer.close()
+	if n := p.count(); n != 0 {
+		t.Fatalf("%d slots taken after the close, want 0", n)
+	}
+	if err := p.keep(r, "K2", &fakePending{}); err != nil {
+		t.Errorf("the slot was not given back: %v", err)
 	}
 }

@@ -111,11 +111,7 @@ func (s *ntlmSession) ended() bool {
 }
 
 func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.Cache, opts AuthErrorHandlers, srvOpts ServerAuthOptions) func(http.Handler) http.Handler {
-	authCache.OnEvicted(func(k string, v interface{}) {
-		if s, ok := v.(*ntlmSession); ok {
-			s.release()
-		}
-	})
+	// The eviction callback it installs releases each session evicted.
 	pending := newPendingHandshakes(authCache, srvOpts)
 
 	// With binding off these are the flags this middleware has always used.

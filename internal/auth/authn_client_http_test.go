@@ -23,7 +23,11 @@ type mockSecurityContext struct {
 	updates   [][]byte
 	released  bool
 	stepIndex int
+	// mutual is what MutualAuthenticated reports.
+	mutual bool
 }
+
+func (m *mockSecurityContext) MutualAuthenticated() bool { return m.mutual }
 
 type mockSecurityStep struct {
 	done  bool
@@ -267,6 +271,82 @@ func TestClientTransportMutualAuth(t *testing.T) {
 				t.Errorf("expected the server's final token to be fed to the context, got %q", secCtx.updates)
 			}
 		})
+	}
+}
+
+// TestClientTransportRequireMutualAuth covers requireMutual: a response
+// reaches the caller only when its token completes the context with mutual
+// authentication established. Without requireMutual the same responses are
+// accepted when the token is missing or the context lacks mutual
+// authentication.
+func TestClientTransportRequireMutualAuth(t *testing.T) {
+	tests := []struct {
+		name        string
+		serverToken string // "" sends no WWW-Authenticate header
+		step        mockSecurityStep
+		mutual      bool
+		wantErr     bool // with requireMutual
+		wantLaxErr  bool // without it
+		wantUpdates int
+	}{
+		{"Mutual", "server-token", mockSecurityStep{done: true}, true, false, false, 1},
+		{"NoToken", "", mockSecurityStep{}, false, true, false, 0},
+		{"CompleteWithoutMutual", "server-token", mockSecurityStep{done: true}, false, true, false, 1},
+		{"Incomplete", "server-token", mockSecurityStep{}, true, true, true, 1},
+	}
+	for _, tt := range tests {
+		for _, require := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/require=%v", tt.name, require), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tt.serverToken != "" {
+						w.Header().Set(wwwAuthenticate, schemeHeader(negotiate, tt.serverToken))
+					}
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer server.Close()
+
+				secCtx := &mockSecurityContext{steps: []mockSecurityStep{tt.step}, mutual: tt.mutual}
+				provider := &mockSecurityProvider{context: secCtx, token: []byte("initial")}
+				transport := newMockTransport(server.Client().Transport, provider, true)
+				transport.requireMutual = require
+
+				req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+				resp, err := transport.RoundTrip(req)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				wantErr := tt.wantLaxErr
+				if require {
+					wantErr = tt.wantErr
+				}
+				if wantErr {
+					if err == nil {
+						t.Fatal("expected a mutual authentication error")
+					}
+					if !strings.Contains(err.Error(), "mutual authentication") {
+						t.Errorf("expected a mutual authentication error, got %v", err)
+					}
+				} else if err != nil {
+					t.Fatalf("RoundTrip returned error: %v", err)
+				}
+				if len(secCtx.updates) != tt.wantUpdates {
+					t.Errorf("expected %d Update calls, got %d", tt.wantUpdates, len(secCtx.updates))
+				}
+			})
+		}
+	}
+}
+
+// TestNewNegotiateTransport_RequireMutualRejectsNTLMFallback checks that the
+// two options are refused together: NTLM can never satisfy the requirement.
+func TestNewNegotiateTransport_RequireMutualRejectsNTLMFallback(t *testing.T) {
+	ct, err := NewNegotiateTransport("HTTP/test.example.local", ClientConfig{RequireMutualAuth: true, NTLMFallback: true})
+	if err == nil {
+		ct.Close() //nolint:errcheck
+		t.Fatal("expected an error combining RequireMutualAuth with NTLMFallback")
+	}
+	if !strings.Contains(err.Error(), "mutual authentication") {
+		t.Errorf("unexpected error: %v", err)
 	}
 }
 

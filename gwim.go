@@ -727,10 +727,11 @@ func NewGSSAPIClient(state tls.ConnectionState) (*GSSAPIClient, error) {
 // --- Outbound authentication transports ---
 
 type clientTransportConfig struct {
-	base         http.RoundTripper
-	ntlmFallback bool
-	allowedHosts []string
-	allowHTTP    bool
+	base          http.RoundTripper
+	ntlmFallback  bool
+	allowedHosts  []string
+	allowHTTP     bool
+	requireMutual bool
 }
 
 // ClientTransportOption configures an outbound authentication transport.
@@ -784,6 +785,25 @@ func WithClientAllowInsecureHTTP() ClientTransportOption {
 	}
 }
 
+// WithClientRequireMutualAuth makes the transport reject any authenticated
+// response from a server that did not prove its identity with Kerberos mutual
+// authentication. The final response must carry the server's token, and that
+// token must complete the security context with mutual authentication
+// established; otherwise the request fails and the response is discarded.
+//
+// Without it, a response that carries no such token is accepted and the
+// server's identity rests on TLS certificate validation alone. With it, a
+// server that cannot authenticate itself - one that does not return the
+// token, or one Negotiate settled on NTLM with - is refused.
+//
+// NTLM never authenticates the server, so this option cannot be combined
+// with WithNTLMFallback: NewNegotiateTransport returns an error.
+func WithClientRequireMutualAuth() ClientTransportOption {
+	return func(c *clientTransportConfig) {
+		c.requireMutual = true
+	}
+}
+
 // ntlmCompatibleTransport returns a transport suitable for NTLM-within-SPNEGO:
 // a single connection per host with HTTP/2 disabled. NTLM binds its
 // half-finished handshake to the TCP connection the challenge arrived on, so
@@ -811,9 +831,11 @@ func ntlmCompatibleTransport() *http.Transport {
 // WithClientAllowedHosts and WithClientAllowInsecureHTTP. An spn with no host
 // component is rejected unless WithClientAllowedHosts names the hosts.
 //
-// If the server returns a mutual authentication token it is verified and a
-// failure aborts the request. A response without one is accepted, so the
-// server's identity rests on TLS certificate validation; do not disable it.
+// Every handshake requests Kerberos mutual authentication. If the server
+// returns a mutual authentication token it is verified and a failure aborts
+// the request. A response without one is accepted, so the server's identity
+// rests on TLS certificate validation; do not disable it. Pass
+// WithClientRequireMutualAuth to refuse such responses instead.
 //
 // Over https each authentication is bound to the TLS connection it is sent on
 // (channel binding), which servers enforcing Extended Protection for
@@ -858,6 +880,7 @@ func NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.Roun
 		Base:              cfg.base,
 		AllowedHosts:      cfg.allowedHosts,
 		AllowInsecureHTTP: cfg.allowHTTP,
+		RequireMutualAuth: cfg.requireMutual,
 	})
 	if err != nil {
 		return nil, nil, err

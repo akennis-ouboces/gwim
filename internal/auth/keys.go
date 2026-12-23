@@ -16,4 +16,7 @@ const (
 	ContextKeyUserDomain     contextKey = "userDomain"
 	ContextKeyConnID         contextKey = "connId"
 	ContextKeyServerCert     contextKey = "serverCert"
+	// ContextKeyConnCloser holds the connection's *connCloser, which runs
+	// cleanups when the connection closes.
+	ContextKeyConnCloser contextKey = "connCloser"
 )

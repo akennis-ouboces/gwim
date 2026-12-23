@@ -103,19 +103,23 @@ func (s *ntlmSession) release() {
 	}
 }
 
+// ended reports whether the session's context has been released.
+func (s *ntlmSession) ended() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
+}
+
 func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.Cache, opts AuthErrorHandlers, srvOpts ServerAuthOptions) func(http.Handler) http.Handler {
-	authCache.OnEvicted(func(k string, v interface{}) {
-		if s, ok := v.(*ntlmSession); ok {
-			s.release()
-		}
-	})
+	// The eviction callback it installs releases each session evicted.
+	pending := newPendingHandshakes(authCache, srvOpts)
 
 	// With binding off these are the flags this middleware has always used.
 	acceptFlags := srvOpts.ChannelBinding.acceptFlags()
 
 	// cbt carries the TLS channel bindings the client's token must match; it
 	// is empty when channel binding is off.
-	step := func(clientToken, cbt []byte, connID uint64) (username string, token []byte, authDone bool, err error) {
+	step := func(r *http.Request, clientToken, cbt []byte, connID uint64) (username string, token []byte, authDone bool, err error) {
 		var sess *ntlmSession
 		authID := fmt.Sprintf("N%d", connID)
 		if cached, found := authCache.Get(authID); found {
@@ -170,17 +174,25 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			sess.release()
 			return "", nil, false, err
 		}
-		authCache.Set(authID, sess, cache.DefaultExpiration)
+		// Each kept handshake holds an SSPI context in LSASS, and a client
+		// can leave one half finished for the price of one token: cap how
+		// many are kept, and drop each when its connection closes rather
+		// than only when it expires. keep decides atomically whether sess is
+		// still the one kept or needs a new slot.
+		if err := pending.keep(r, authID, sess); err != nil {
+			sess.release()
+			return "", nil, false, err
+		}
 		return "", challenge, false, nil
 	}
 
 	// handleNTLM is step with its contract checked.
-	handleNTLM := func(clientToken, cbt []byte, connID uint64) (string, []byte, bool, error) {
+	handleNTLM := func(r *http.Request, clientToken, cbt []byte, connID uint64) (string, []byte, bool, error) {
 		contract.Require(len(clientToken) > 0, "handleNTLM needs a client token")
 		// Connection 0 would be one cache slot shared by every unconfigured
 		// connection; the middleware refuses such requests before this.
 		contract.Require(connID != 0, "handleNTLM needs the connection's ID")
-		username, token, authDone, err := step(clientToken, cbt, connID)
+		username, token, authDone, err := step(r, clientToken, cbt, connID)
 		// A finished handshake sends nothing back, and one still in progress
 		// always has a challenge to send.
 		contract.Ensure(!authDone || token == nil, "completed NTLM handshake produced a challenge")
@@ -251,7 +263,7 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 			return nil
 		}
 
-		username, outputToken, authDone, err := handleNTLM(clientToken, cbt, connID)
+		username, outputToken, authDone, err := handleNTLM(r, clientToken, cbt, connID)
 
 		if err != nil {
 			authCache.Delete(authID)

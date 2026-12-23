@@ -153,6 +153,7 @@ router.Use(sspiProvider.Middleware)
 | `WithNTLM()` | Use NTLM instead of Kerberos. Required for non-domain or localhost scenarios. |
 | `WithSSPIErrorHandlers(h AuthErrorHandlers)` | Override default error responses. |
 | `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. Off by default. See below. |
+| `WithMaxPendingHandshakes(n int)` | Cap the logins kept between legs (every NTLM login, and the rare Kerberos one that needs a second leg); default `DefaultMaxPendingHandshakes`, 10000. Each holds a Windows security context that any client can open before authenticating. When the cap is full, a new login replaces the longest-waiting one if that has expired or waited over a second for its next leg; otherwise it is refused through `OnAuthFailed` with `gwim.ErrTooManyHandshakes`. Logins that finish in one leg are never refused. |
 | `WithAllowedDomains(domains ...string)` | Only accept clients from the listed domains (case-insensitive); anyone else gets `403 Forbidden`. Kerberos reports the realm as a DNS name (`CORP.EXAMPLE.COM`) and NTLM reports the NetBIOS name (`CORP`), so list both forms. |
 
 > [!WARNING]
@@ -179,7 +180,7 @@ gwim.ConfigureServer(server *http.Server, p *SSPIProvider) error
 
 - It gives every connection a unique ID. NTLM needs this on every login, to tie its two legs to the connection they began on. Kerberos needs it whenever SSPI does not finish a Negotiate exchange in one leg; most clients finish in one, so a server without it would work in testing and then fail for the occasional client.
 - When `p` was created with `WithChannelBinding` in a mode other than `ChannelBindingOff`, it also records the certificate each TLS connection presented (see below).
-- It wraps any existing `ConnContext`, so callbacks you set keep working.
+- It wraps any existing `ConnContext` and `ConnState`, so callbacks you set keep working. Set them **before** calling `ConfigureServer`. The `ConnState` hook drops a login a client left half finished as soon as its connection closes. A `ConnState` callback assigned afterwards must call the one it replaces; otherwise such logins are dropped only when they expire.
 
 **Forgetting it is caught on the first request.** The middleware checks every request, before anything else, and refuses any that did not arrive on a server prepared by `ConfigureServer`, the very first challenge included. It calls `OnServerNotConfigured` with an error wrapping `gwim.ErrServerNotConfigured`. The default handler logs the mistake once and answers `500 Internal Server Error`. Nothing is authenticated until the server is fixed.
 
@@ -430,7 +431,7 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 |---|---|
 | `OnUnauthorized` | The `Authorization` header is missing or invalid |
 | `OnInvalidToken` | The base64 token from the client is malformed |
-| `OnAuthFailed` | An error occurs during the SSPI/GSSAPI token exchange |
+| `OnAuthFailed` | An error occurs during the SSPI/GSSAPI token exchange, or a login that needs another leg cannot be kept because `WithMaxPendingHandshakes` is reached (`err` wraps `gwim.ErrTooManyHandshakes`; answer `503 Service Unavailable` by checking `errors.Is` if you prefer it to the default `401`) |
 | `OnIdentityError` | The username cannot be retrieved after successful auth |
 | `OnDomainNotAllowed` | The client authenticated, but its domain is not in the `WithAllowedDomains` list (default: `403 Forbidden`) |
 | `OnUserNotFound` | `WithLDAPRejectUnknownUsers` is set and the directory does not know the user, or the account is disabled (default: `403 Forbidden`) |

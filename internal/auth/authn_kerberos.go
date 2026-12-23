@@ -5,6 +5,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -156,6 +157,9 @@ func (k *sspiKerberosContext) PackageName() (string, error) {
 // middleware refuses it rather than downgrade silently.
 const kerberosPackage = "Kerberos"
 
+// ntlmSignature opens every raw NTLM message.
+var ntlmSignature = []byte("NTLMSSP\x00")
+
 // kerberosSession owns one in-progress Negotiate server context between the
 // legs of a multi-leg handshake, the same way ntlmSession does for NTLM.
 type kerberosSession struct {
@@ -172,6 +176,13 @@ func (s *kerberosSession) release() {
 		s.released = true
 		_ = s.ctx.Release()
 	}
+}
+
+// ended reports whether the session's context has been released.
+func (s *kerberosSession) ended() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
 }
 
 func KerberosAuthn(serverCreds *sspi.Credentials, opts AuthErrorHandlers, srvOpts ServerAuthOptions) func(http.Handler) http.Handler {
@@ -191,11 +202,8 @@ func KerberosAuthn(serverCreds *sspi.Credentials, opts AuthErrorHandlers, srvOpt
 // wantPackage is the package the completed context must have used; anything
 // else is refused. Only tests pass something other than kerberosPackage.
 func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions *cache.Cache, wantPackage string, errHndlrs AuthErrorHandlers, srvOpts ServerAuthOptions) func(http.Handler) http.Handler {
-	sessions.OnEvicted(func(_ string, v interface{}) {
-		if s, ok := v.(*kerberosSession); ok {
-			s.release()
-		}
-	})
+	// The eviction callback it installs releases each session evicted.
+	pending := newPendingHandshakes(sessions, srvOpts)
 
 	// authenticate is the middleware's work on one request: it returns the
 	// request to hand on, carrying the identity, or nil when it has answered
@@ -235,6 +243,18 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 			errHndlrs.GetOnInvalidToken()(w, r, err)
 			return nil
 		}
+		// A raw NTLM message can only ever end in NTLM, which is refused
+		// once the handshake completes. Refuse it now, before SSPI builds a
+		// context the client need never finish. A handshake already kept for
+		// the connection is dropped too, as a failed leg would drop it: left
+		// in place it would hold its slot, and take the client's next token.
+		if strings.EqualFold(wantPackage, kerberosPackage) && bytes.HasPrefix(clientToken, ntlmSignature) {
+			if r.ProtoMajor == 1 {
+				pending.dropConnection(kerberosSessionID(connID))
+			}
+			errHndlrs.GetOnAuthFailed()(w, r, errors.New("client offered a raw NTLM token, not Kerberos"))
+			return nil
+		}
 
 		// Fail closed: with binding on, a request whose bindings cannot be
 		// worked out is refused rather than authenticated unbound.
@@ -256,7 +276,7 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 		var sessID string
 		var sess *kerberosSession
 		if trackable {
-			sessID = fmt.Sprintf("K%d", connID)
+			sessID = kerberosSessionID(connID)
 			if v, found := sessions.Get(sessID); found {
 				sess, _ = v.(*kerberosSession)
 			}
@@ -303,7 +323,17 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 				return nil
 			}
 			contract.Invariant(sessID != "", "a trackable handshake has no session ID")
-			sessions.Set(sessID, sess, cache.DefaultExpiration)
+			// Each kept handshake holds an SSPI context in LSASS, and a
+			// client can leave one half finished for the price of one
+			// token: cap how many are kept, and drop each when its
+			// connection closes rather than only when it expires. keep
+			// decides atomically whether sess is still the one kept or needs
+			// a new slot.
+			if err := pending.keep(r, sessID, sess); err != nil {
+				end()
+				errHndlrs.GetOnAuthFailed()(w, r, err)
+				return nil
+			}
 			w.Header().Set(wwwAuthenticate, negotiate+" "+base64.StdEncoding.EncodeToString(outToken))
 			errHndlrs.GetOnUnauthorized()(w, r, errors.New("negotiation in progress"))
 			return nil
@@ -364,6 +394,10 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 		})
 	}
 }
+
+// kerberosSessionID is the key a connection's kept Negotiate handshake is
+// cached under.
+func kerberosSessionID(connID uint64) string { return fmt.Sprintf("K%d", connID) }
 
 // hasRestoredIdentity reports whether r already carries a whole identity -
 // a username and the domain it authenticated from - so the authentication

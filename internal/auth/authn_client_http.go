@@ -48,6 +48,11 @@ func tokenKind(token []byte) string {
 	if token[0] == 0x60 {
 		return fmt.Sprintf("SPNEGO(%d bytes)", len(token))
 	}
+	if token[0] == 0xa1 {
+		// A SPNEGO NegTokenResp, the server's reply; the final one carries
+		// the Kerberos AP-REP when mutual authentication is in use.
+		return fmt.Sprintf("SPNEGO-resp(%d bytes)", len(token))
+	}
 	return fmt.Sprintf("unknown(0x%02x, %d bytes)", token[0], len(token))
 }
 
@@ -838,21 +843,33 @@ func (t *ClientTransport) handshake(req *http.Request, provider clientSecurityPr
 func (t *ClientTransport) verifyFinalToken(secCtx clientSecurityContext, serverToken []byte) error {
 	if len(serverToken) == 0 {
 		if t.requireMutual {
+			debugf("mutual auth: REJECTED - the final response carried no server token (required)")
 			return errors.New("the server sent no mutual authentication token")
 		}
+		debugf("mutual auth: not performed - the final response carried no server token; the server's identity rests on TLS alone")
 		return nil
 	}
+	debugf("mutual auth: verifying the server's final token %s", tokenKind(serverToken))
 	done, _, err := secCtx.Update(serverToken)
 	if err != nil {
+		debugf("mutual auth: REJECTED - the security package refused the server's token: %v", err)
 		return err
 	}
 	if !done {
+		debugf("mutual auth: REJECTED - the server's token left the security context incomplete")
 		return errors.New("the server's final token did not complete the security context")
 	}
-	if t.requireMutual {
-		if r, ok := secCtx.(mutualAuthReporter); !ok || !r.MutualAuthenticated() {
-			return errors.New("the security context completed without mutual authentication")
-		}
+	r, ok := secCtx.(mutualAuthReporter)
+	mutual := ok && r.MutualAuthenticated()
+	debugf("mutual auth: security context complete; ISC_RET_MUTUAL_AUTH established=%v (required=%v)", mutual, t.requireMutual)
+	if t.requireMutual && !mutual {
+		debugf("mutual auth: REJECTED - the context completed without mutual authentication (Negotiate likely settled on NTLM)")
+		return errors.New("the security context completed without mutual authentication")
+	}
+	if mutual {
+		debugf("mutual auth: VERIFIED - the server proved it holds the key for %q", t.target)
+	} else {
+		debugf("mutual auth: not established - the server's identity rests on TLS alone")
 	}
 	return nil
 }

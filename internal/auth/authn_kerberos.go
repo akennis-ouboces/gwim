@@ -178,6 +178,13 @@ func (s *kerberosSession) release() {
 	}
 }
 
+// ended reports whether the session's context has been released.
+func (s *kerberosSession) ended() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
+}
+
 func KerberosAuthn(serverCreds *sspi.Credentials, opts AuthErrorHandlers, srvOpts ServerAuthOptions) func(http.Handler) http.Handler {
 	opts.ApplyGeneralError()
 	return kerberosAuthn(serverCreds, &defaultKerberosProvider{}, cache.New(1*time.Minute, 2*time.Minute), kerberosPackage, opts, srvOpts)
@@ -200,6 +207,7 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 			s.release()
 		}
 	})
+	pending := newPendingHandshakes(sessions, srvOpts)
 
 	// authenticate is the middleware's work on one request: it returns the
 	// request to hand on, carrying the identity, or nil when it has answered
@@ -272,7 +280,6 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 				sess, _ = v.(*kerberosSession)
 			}
 		}
-		alreadyKept := sess != nil
 		// end drops the handshake: the cache entry, whose eviction
 		// releases it, and the context itself, which may not be cached.
 		end := func() {
@@ -318,14 +325,14 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 			// Each kept handshake holds an SSPI context in LSASS, and a
 			// client can leave one half finished for the price of one
 			// token: cap how many are kept, and drop each when its
-			// connection closes rather than only when it expires.
-			if err := admitHandshake(sessions, alreadyKept, srvOpts); err != nil {
+			// connection closes rather than only when it expires. keep
+			// decides atomically whether sess is still the one kept or needs
+			// a new slot.
+			if err := pending.keep(r, sessID, sess); err != nil {
 				end()
 				errHndlrs.GetOnAuthFailed()(w, r, err)
 				return nil
 			}
-			sessions.Set(sessID, sess, cache.DefaultExpiration)
-			dropOnClose(r, sessions, sessID)
 			w.Header().Set(wwwAuthenticate, negotiate+" "+base64.StdEncoding.EncodeToString(outToken))
 			errHndlrs.GetOnUnauthorized()(w, r, errors.New("negotiation in progress"))
 			return nil

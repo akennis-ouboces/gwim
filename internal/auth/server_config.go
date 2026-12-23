@@ -165,14 +165,94 @@ func dropOnClose(r *http.Request, sessions *cache.Cache, id string) {
 	}
 }
 
-// admitHandshake reports whether sessions may take one more half-finished
-// handshake under the limit in o. A handshake already kept there is always
-// admitted: only a new one adds to the count.
-func admitHandshake(sessions *cache.Cache, alreadyKept bool, o ServerAuthOptions) error {
-	if alreadyKept || sessions.ItemCount() < o.maxPendingHandshakes() {
-		return nil
+// errHandshakeDropped is keep's refusal of a handshake that was evicted -
+// its connection closed, or it expired - while its leg was being processed.
+var errHandshakeDropped = errors.New("gwim: the handshake was dropped before its next leg could be kept")
+
+// pendingSession is a handshake a middleware keeps between legs.
+type pendingSession interface {
+	// ended reports whether the session's context has been released.
+	ended() bool
+}
+
+// pendingHandshakes is one middleware's cache of half-finished handshakes,
+// with the cap on how many it keeps. The cache's eviction callback must
+// release the session evicted.
+//
+// The cap is exact. keep is the only way an entry gets into the cache, and
+// it checks the count and inserts under mu, so no two keeps can both see
+// room for the last slot. Everything else - completion, failure, a
+// connection closing, the janitor expiring an entry - only removes entries,
+// without mu, and a removal racing a keep can only leave the count lower than
+// keep saw. ItemCount includes entries that have expired but not yet been
+// evicted; each still holds its context until it is, so it is rightly
+// counted.
+//
+// Lock order: mu, then the cache's own lock (taken and dropped inside each
+// cache call), then a session's mu (in ended, and in release when a Delete
+// under mu evicts). Nothing takes mu while holding a session's mu.
+type pendingHandshakes struct {
+	mu       sync.Mutex
+	sessions *cache.Cache
+	max      int
+}
+
+// newPendingHandshakes caps sessions at o's MaxPendingHandshakes, with the
+// default for zero; Validate refuses a negative cap before this is reached.
+func newPendingHandshakes(sessions *cache.Cache, o ServerAuthOptions) *pendingHandshakes {
+	contract.Require(sessions != nil, "pending handshakes need a cache")
+	max := o.maxPendingHandshakes()
+	contract.Ensure(max > 0, "the cap on pending handshakes is not positive")
+	return &pendingHandshakes{sessions: sessions, max: max}
+}
+
+// keep keeps sess under id for its next leg, refreshing its expiry, or
+// refuses it. Continuing a handshake still kept under id takes no new slot.
+// Otherwise sess needs one: whatever else is under id - an expired entry, or
+// one this handshake replaces - is evicted first, so its context is released
+// rather than silently overwritten, and sess itself is refused if it was
+// evicted and released while its leg was processed.
+//
+// On success keep arranges for the entry to be dropped when r's connection
+// closes. On failure the caller still owns sess and must release it.
+func (p *pendingHandshakes) keep(r *http.Request, id string, sess pendingSession) error {
+	contract.Require(id != "" && sess != nil, "keep needs a session and its ID")
+	if err := p.insert(id, sess); err != nil {
+		return err
 	}
-	return ErrTooManyHandshakes
+	// Outside mu: on a connection already closed this runs the Delete at
+	// once, which is then just one more removal.
+	dropOnClose(r, p.sessions, id)
+	return nil
+}
+
+// insert is keep's work, under p.mu. The deferred unlock keeps mu from
+// staying held if a contract check in an eviction callback panics, which
+// guardStep recovers.
+func (p *pendingHandshakes) insert(id string, sess pendingSession) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// Already kept. Replace succeeds only while the entry is there and
+	// unexpired, atomically under the cache's lock, and leaves the count as
+	// it was. If a removal took the entry after Get, sess is handled as new.
+	if cur, found := p.sessions.Get(id); found && cur == sess {
+		if p.sessions.Replace(id, sess, cache.DefaultExpiration) == nil {
+			return nil
+		}
+	}
+	// A new slot. Delete evicts even an expired entry, which Add or Set would
+	// overwrite without the eviction callback, leaking its context.
+	p.sessions.Delete(id)
+	if sess.ended() {
+		return errHandshakeDropped
+	}
+	if p.sessions.ItemCount() >= p.max {
+		return ErrTooManyHandshakes
+	}
+	// Under mu nothing can have added id since the Delete, so Add cannot
+	// fail; if it somehow did, nothing was inserted and the caller releases
+	// sess.
+	return p.sessions.Add(id, sess, cache.DefaultExpiration)
 }
 
 // serverConnection returns the ID ConfigureServer gave r's connection, or

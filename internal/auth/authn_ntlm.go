@@ -103,12 +103,20 @@ func (s *ntlmSession) release() {
 	}
 }
 
+// ended reports whether the session's context has been released.
+func (s *ntlmSession) ended() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
+}
+
 func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.Cache, opts AuthErrorHandlers, srvOpts ServerAuthOptions) func(http.Handler) http.Handler {
 	authCache.OnEvicted(func(k string, v interface{}) {
 		if s, ok := v.(*ntlmSession); ok {
 			s.release()
 		}
 	})
+	pending := newPendingHandshakes(authCache, srvOpts)
 
 	// With binding off these are the flags this middleware has always used.
 	acceptFlags := srvOpts.ChannelBinding.acceptFlags()
@@ -121,7 +129,6 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 		if cached, found := authCache.Get(authID); found {
 			sess, _ = cached.(*ntlmSession)
 		}
-		alreadyKept := sess != nil
 		if sess == nil {
 			sess = &ntlmSession{ctx: np.NewServerContext(serverCreds, acceptFlags)}
 		}
@@ -174,13 +181,12 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 		// Each kept handshake holds an SSPI context in LSASS, and a client
 		// can leave one half finished for the price of one token: cap how
 		// many are kept, and drop each when its connection closes rather
-		// than only when it expires.
-		if err := admitHandshake(authCache, alreadyKept, srvOpts); err != nil {
+		// than only when it expires. keep decides atomically whether sess is
+		// still the one kept or needs a new slot.
+		if err := pending.keep(r, authID, sess); err != nil {
 			sess.release()
 			return "", nil, false, err
 		}
-		authCache.Set(authID, sess, cache.DefaultExpiration)
-		dropOnClose(r, authCache, authID)
 		return "", challenge, false, nil
 	}
 

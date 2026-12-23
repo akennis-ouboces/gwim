@@ -21,7 +21,7 @@ func main() {
 	certFromCurrentUser := flag.Bool("cert-from-current-user", false,            "Whether to pull the certificate from the CurrentUser store instead of LocalMachine")
 	useNTLM            := flag.Bool("use-ntlm",                false,            "Use NTLM instead of Kerberos (required for non-domain or localhost scenarios)")
 	allowedDomains     := flag.String("allowed-domains",       "",               "Comma-separated domains users may authenticate from, e.g. \"CORP,corp.example.com\" (list both the NetBIOS and DNS forms). Empty accepts any trusted domain")
-	channelBinding     := flag.String("channel-binding",       "off",            "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
+	channelBinding     := flag.String("channel-binding",       "when-supported", "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
 	flag.Parse()
 
 	var bindingMode gwim.ChannelBindingMode

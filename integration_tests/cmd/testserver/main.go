@@ -6,9 +6,16 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"flag"
 	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -39,14 +46,24 @@ func main() {
 	if *useNTLM {
 		sspiOpts = append(sspiOpts, gwim.WithNTLM())
 	}
+	// The integration client drives SSPI directly and sends no channel
+	// bindings, which binding (on by default) would refuse.
+	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(gwim.ChannelBindingOff))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
 	if err != nil {
 		log.Fatalf("Failed to create SSPI provider: %v", err)
 	}
 
+	// gwim authenticates only over TLS. The certificate is made for this
+	// run; the integration client does not verify it.
+	cert, err := selfSignedCert()
+	if err != nil {
+		log.Fatalf("Failed to create a certificate: %v", err)
+	}
 	server := &http.Server{
-		Addr:    *addr,
-		Handler: sspiProvider.Middleware(mux),
+		Addr:      *addr,
+		Handler:   sspiProvider.Middleware(mux),
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 	}
 
 	if err := gwim.ConfigureServer(server, sspiProvider); err != nil {
@@ -58,14 +75,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", *addr, err)
 	}
-	fmt.Printf("Test server listening on %s (NTLM=%v)\n", ln.Addr().String(), *useNTLM)
+	fmt.Printf("Test server listening on https://%s (NTLM=%v)\n", ln.Addr().String(), *useNTLM)
 
 	// Graceful shutdown
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := server.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server failure: %v", err)
 		}
 	}()
@@ -81,4 +98,32 @@ func main() {
 	}
 
 	fmt.Println("Server exiting")
+}
+
+// selfSignedCert makes a throwaway certificate for this machine's names and
+// loopback addresses.
+func selfSignedCert() (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	names := []string{"localhost"}
+	if host, err := os.Hostname(); err == nil {
+		names = append(names, host)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "gwim testserver"},
+		DNSNames:     names,
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }

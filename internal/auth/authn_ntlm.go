@@ -205,8 +205,13 @@ func ntlmAuthn(serverCreds *sspi.Credentials, np ntlmProvider, authCache *cache.
 	// request to hand on, carrying the identity, or nil when it has answered
 	// the request itself.
 	authenticate := func(w http.ResponseWriter, r *http.Request) *http.Request {
-		// Before anything else, even a restored identity: a server that
-		// ConfigureServer did not prepare is refused on every request.
+		// Before anything else, even a restored identity: a request that
+		// did not come over TLS is refused without a challenge.
+		if !requireTLS(w, r, opts) {
+			return nil
+		}
+		// Next, a server that ConfigureServer did not prepare is refused on
+		// every request.
 		connID, ok := requireServerConnection(w, r, opts, srvOpts.ChannelBinding)
 		if !ok {
 			return nil

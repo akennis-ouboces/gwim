@@ -177,7 +177,7 @@ func TestNtlmAuthn_ContinueWithoutChallengeRefused(t *testing.T) {
 	np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{sc}}
 	mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), AuthErrorHandlers{}, ServerAuthOptions{})
 	req := httptest.NewRequest("GET", "/", nil)
-	req = req.WithContext(context.WithValue(req.Context(), ContextKeyConnID, uint64(7)))
+	req = onConn(req, 7)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
 	rr := httptest.NewRecorder()
 	mw(mustNotReach(t)).ServeHTTP(rr, req)
@@ -198,7 +198,7 @@ func TestNtlmAuthn_ContinueWithoutChallengeRefused(t *testing.T) {
 // request fails closed with an internal error instead of crashing.
 func TestNtlmAuthn_MissingContextFailsClosed(t *testing.T) {
 	mw := ntlmAuthn(nil, &mockNtlmProvider{}, cache.New(time.Minute, time.Minute), AuthErrorHandlers{}, ServerAuthOptions{})
-	req := httptest.NewRequest("GET", "/", nil)
+	req := onConn(httptest.NewRequest("GET", "/", nil), 7)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
 	rr := httptest.NewRecorder()
 	mw(mustNotReach(t)).ServeHTTP(rr, req)

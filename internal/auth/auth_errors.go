@@ -34,7 +34,7 @@ type AuthErrorHandlers struct {
 	// account disabled, or finds it ambiguous.
 	OnUserNotFound AuthErrorHandler
 	// OnGeneralError is a catch-all for any request-error handler that is not
-	// set. It does not cover OnInternalError or OnServerNotConfigured, whose
+	// set, OnTLSRequired included. It does not cover OnInternalError or OnServerNotConfigured, whose
 	// errors carry internal diagnostics; set those explicitly to override them.
 	OnGeneralError AuthErrorHandler
 	// OnLdapConnectionError is called when a connection to the LDAP server cannot be established.
@@ -52,6 +52,11 @@ type AuthErrorHandlers struct {
 	// request: the request is refused and err wraps ErrServerNotConfigured.
 	// The default logs the problem once and answers 500.
 	OnServerNotConfigured AuthErrorHandler
+	// OnTLSRequired is called for every request that reaches the
+	// authentication middleware over plain HTTP rather than TLS. The request
+	// is refused before any challenge is sent, and err wraps ErrTLSRequired.
+	// The default answers 403 Forbidden.
+	OnTLSRequired AuthErrorHandler
 }
 
 // DefaultAuthErrorHandlers returns the default authentication options with hardcoded behaviors.
@@ -90,6 +95,9 @@ func DefaultAuthErrorHandlers() AuthErrorHandlers {
 			})
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		},
+		OnTLSRequired: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, "HTTPS Required", http.StatusForbidden)
+		},
 	}
 }
 
@@ -125,6 +133,9 @@ func (o *AuthErrorHandlers) ApplyGeneralError() {
 	}
 	if o.OnLdapLookupError == nil {
 		o.OnLdapLookupError = o.OnGeneralError
+	}
+	if o.OnTLSRequired == nil {
+		o.OnTLSRequired = o.OnGeneralError
 	}
 	// OnInternalError and OnServerNotConfigured are deliberately left alone:
 	// their errors carry internal diagnostics (file and line of a failed
@@ -214,4 +225,12 @@ func (o AuthErrorHandlers) GetOnServerNotConfigured() AuthErrorHandler {
 		return o.OnServerNotConfigured
 	}
 	return defaultHandlers.OnServerNotConfigured
+}
+
+// GetOnTLSRequired returns the OnTLSRequired handler or the default.
+func (o AuthErrorHandlers) GetOnTLSRequired() AuthErrorHandler {
+	if o.OnTLSRequired != nil {
+		return o.OnTLSRequired
+	}
+	return defaultHandlers.OnTLSRequired
 }

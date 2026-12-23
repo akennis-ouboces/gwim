@@ -185,7 +185,7 @@ func TestNtlmAuthn(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			})
 
-			req := httptest.NewRequest("GET", "http://example.com/foo", nil)
+			req := overTLS(httptest.NewRequest("GET", "https://example.com/foo", nil))
 			if tt.setupContext != nil {
 				req = tt.setupContext(req)
 			}

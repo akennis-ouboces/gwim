@@ -5,7 +5,6 @@
 package auth
 
 import (
-	"context"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -249,7 +248,7 @@ func TestNtlmAuthn_NameFailureIsIdentityError(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
-	req = req.WithContext(context.WithValue(req.Context(), ContextKeyConnID, uint64(7)))
+	req = onConn(req, 7)
 	handler.ServeHTTP(httptest.NewRecorder(), req)
 
 	if !identityErr || authFailed {

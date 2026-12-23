@@ -7,6 +7,7 @@ package auth
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -37,7 +38,7 @@ func TestEmptyToken_RejectedBeforeSSPI(t *testing.T) {
 			mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{})
 			req := httptest.NewRequest("GET", "/", nil)
 			req.Header.Set(authorization, h)
-			req = req.WithContext(context.WithValue(req.Context(), ContextKeyConnID, uint64(7)))
+			req = onConn(req, 7)
 			rr := httptest.NewRecorder()
 			mw(next).ServeHTTP(rr, req)
 			if rr.Code != http.StatusBadRequest {
@@ -73,10 +74,10 @@ func TestEmptyToken_OverRealConnection(t *testing.T) {
 	srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, ContextKeyConnID, uint64(1))
 	}
-	srv.Start()
+	srv.StartTLS()
 	defer srv.Close()
 
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
 	}

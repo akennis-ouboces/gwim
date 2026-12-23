@@ -168,10 +168,10 @@ func TestKerberosAuthn_ReleasesHandshakeOnConnectionClose(t *testing.T) {
 	if err := ConfigureServer(srv.Config, ChannelBindingOff); err != nil {
 		t.Fatal(err)
 	}
-	srv.Start()
+	srv.StartTLS()
 	defer srv.Close()
 
-	tr := &http.Transport{}
+	tr := srv.Client().Transport.(*http.Transport).Clone()
 	defer tr.CloseIdleConnections()
 	req, _ := http.NewRequest("GET", srv.URL, nil)
 	req.Header.Set(authorization, negotiateSpc+base64.StdEncoding.EncodeToString([]byte("first")))
@@ -300,12 +300,13 @@ func TestKerberosAuthn_SharedAcrossServers(t *testing.T) {
 		if err := ConfigureServer(srv.Config, ChannelBindingOff); err != nil {
 			t.Fatal(err)
 		}
-		srv.Start()
+		srv.StartTLS()
 		t.Cleanup(srv.Close)
 		return srv
 	}
 	srvA, srvB := start(), start()
-	trA, trB := &http.Transport{}, &http.Transport{}
+	trA := srvA.Client().Transport.(*http.Transport).Clone()
+	trB := srvB.Client().Transport.(*http.Transport).Clone()
 	defer trA.CloseIdleConnections()
 	defer trB.CloseIdleConnections()
 

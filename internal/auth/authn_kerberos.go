@@ -209,10 +209,15 @@ func kerberosAuthn(serverCreds *sspi.Credentials, kp kerberosProvider, sessions 
 	// request to hand on, carrying the identity, or nil when it has answered
 	// the request itself.
 	authenticate := func(w http.ResponseWriter, r *http.Request) *http.Request {
-		// Before anything else, even a restored identity: a server that
-		// ConfigureServer did not prepare is refused on every request, so
-		// the mistake shows on the first one rather than only for the
-		// occasional client that needs a second leg.
+		// Before anything else, even a restored identity: a request that
+		// did not come over TLS is refused without a challenge, so no
+		// client is ever asked to send its token in the clear.
+		if !requireTLS(w, r, errHndlrs) {
+			return nil
+		}
+		// Next, a server that ConfigureServer did not prepare is refused on
+		// every request, so the mistake shows on the first one rather than
+		// only for the occasional client that needs a second leg.
 		connID, ok := requireServerConnection(w, r, errHndlrs, srvOpts.ChannelBinding)
 		if !ok {
 			return nil

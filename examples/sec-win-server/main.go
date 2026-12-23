@@ -265,7 +265,7 @@ func main() {
 	ldapUsersDN := flag.String("ldap-users-dn", "", "The DN for users in the LDAP server")
 	ldapServiceAccountSPN := flag.String("ldap-service-account-spn", "", "The SPN for the service account in the LDAP server")
 	allowedDomains := flag.String("allowed-domains", "", "Comma-separated domains users may authenticate from, e.g. \"CORP,corp.example.com\" (list both the NetBIOS and DNS forms). Empty accepts any trusted domain")
-	channelBinding := flag.String("channel-binding", "off", "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
+	channelBinding := flag.String("channel-binding", "when-supported", "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
 	flag.Parse()
 
 	if err := runServer(*serverAddr, *certSubject, *certFromCurrentUser, *useNTLM, *ldapAddress, *ldapUsersDN, *ldapServiceAccountSPN, *allowedDomains, *channelBinding); err != nil {

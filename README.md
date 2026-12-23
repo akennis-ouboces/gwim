@@ -152,7 +152,7 @@ router.Use(sspiProvider.Middleware)
 |---|---|
 | `WithNTLM()` | Use NTLM instead of Kerberos. Required for non-domain or localhost scenarios. |
 | `WithSSPIErrorHandlers(h AuthErrorHandlers)` | Override default error responses. |
-| `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. Off by default. See below. |
+| `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. On by default (`ChannelBindingWhenSupported`); pass `ChannelBindingOff` to turn it off. See below. |
 | `WithMaxPendingHandshakes(n int)` | Cap the logins kept between legs (every NTLM login, and the rare Kerberos one that needs a second leg); default `DefaultMaxPendingHandshakes`, 10000. Each holds a Windows security context that any client can open before authenticating. When the cap is full, a new login replaces the longest-waiting one if that has expired or waited over a second for its next leg; otherwise it is refused through `OnAuthFailed` with `gwim.ErrTooManyHandshakes`. Logins that finish in one leg are never refused. |
 | `WithAllowedDomains(domains ...string)` | Only accept clients from the listed domains (case-insensitive); anyone else gets `403 Forbidden`. Kerberos reports the realm as a DNS name (`CORP.EXAMPLE.COM`) and NTLM reports the NetBIOS name (`CORP`), so list both forms. |
 
@@ -179,12 +179,26 @@ gwim.ConfigureServer(server *http.Server, p *SSPIProvider) error
 **Every `http.Server` that serves an `SSPIProvider`'s middleware must be passed to `ConfigureServer`**, after `server.TLSConfig` is set and before the server starts. It is not optional, whichever protocol you use:
 
 - It gives every connection a unique ID. NTLM needs this on every login, to tie its two legs to the connection they began on. Kerberos needs it whenever SSPI does not finish a Negotiate exchange in one leg; most clients finish in one, so a server without it would work in testing and then fail for the occasional client.
-- When `p` was created with `WithChannelBinding` in a mode other than `ChannelBindingOff`, it also records the certificate each TLS connection presented (see below).
+- Unless `p` was created with `WithChannelBinding(gwim.ChannelBindingOff)`, it also records the certificate each TLS connection presented (see below). `server.TLSConfig` must then be set; passing the certificate only as files to `ListenAndServeTLS` is not enough.
 - It wraps any existing `ConnContext` and `ConnState`, so callbacks you set keep working. Set them **before** calling `ConfigureServer`. The `ConnState` hook drops a login a client left half finished as soon as its connection closes. A `ConnState` callback assigned afterwards must call the one it replaces; otherwise such logins are dropped only when they expire.
 
 **Forgetting it is caught on the first request.** The middleware checks every request, before anything else, and refuses any that did not arrive on a server prepared by `ConfigureServer`, the very first challenge included. It calls `OnServerNotConfigured` with an error wrapping `gwim.ErrServerNotConfigured`. The default handler logs the mistake once and answers `500 Internal Server Error`. Nothing is authenticated until the server is fixed.
 
 If one server carries the middleware of several providers, pass the one with channel binding on, if any.
+
+#### TLS is required
+
+The middleware authenticates only over TLS. A request that arrives over plain HTTP is refused before anything else, before any challenge is sent, so a client is never asked to send its Kerberos ticket or NTLM response in the clear. The refusal goes through `OnTLSRequired` with `gwim.ErrTLSRequired` (default: `403 Forbidden`). There is no option to turn this off.
+
+TLS must terminate in the Go process. Behind a TLS-terminating proxy or load balancer the request reaches gwim over plain HTTP and is refused.
+
+To send visitors who type `http://` to the HTTPS address, run a separate server on port 80 that only redirects and carries no gwim middleware:
+
+```go
+go http.ListenAndServe(":80", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
+}))
+```
 
 **NTLM and HTTP/2:** NTLM tokens are only accepted over HTTP/1.x, because HTTP/2 multiplexes requests over one connection and a handshake cannot be tied to it. HTTP/2 can stay enabled on the server — the `WWW-Authenticate: NTLM` challenge is still sent over it, and browsers respond by repeating the request over HTTP/1.1. A client that sends an NTLM token over HTTP/2 gets an authentication failure (`OnAuthFailed`).
 
@@ -205,8 +219,8 @@ Without channel binding, an attacker who can get a user's machine to authenticat
 
 | Mode | Behaviour |
 |---|---|
-| `ChannelBindingOff` | No binding (default). |
-| `ChannelBindingWhenSupported` | Rejects a wrong binding, and a missing binding from a client that supports channel binding. Still accepts clients that predate channel binding altogether. |
+| `ChannelBindingOff` | No binding. |
+| `ChannelBindingWhenSupported` | Rejects a wrong binding, and a missing binding from a client that supports channel binding. Still accepts clients that predate channel binding altogether. This is the default. |
 | `ChannelBindingRequired` | Rejects every client that does not present the correct binding. |
 
 With channel binding on, `ConfigureServer` also records which certificate each TLS connection presented. It then:
@@ -215,10 +229,10 @@ With channel binding on, `ConfigureServer` also records which certificate each T
 - moves certificate selection into `GetCertificate` (a static certificate is served from there and `Certificates` is emptied);
 - switches TLS session resumption off, since a resumed handshake presents no certificate to record — every new connection does a full handshake.
 
-Things to know before turning it on:
+Things to know:
 
-- **TLS must terminate in this process.** Behind a TLS-terminating proxy or load balancer the client is bound to the proxy's certificate and every login fails.
-- **It fails closed.** With a mode other than `ChannelBindingOff`, a request whose connection has no recorded certificate (plain HTTP) is refused with `OnAuthFailed`, and one on a server `ConfigureServer` prepared for a provider without channel binding is refused with `OnServerNotConfigured`.
+- **Turning it off.** Pass `WithChannelBinding(gwim.ChannelBindingOff)` when clients cannot send the binding, or when your `TLSConfig` cannot meet the requirements above (for example it needs `GetConfigForClient`).
+- **It fails closed.** With a mode other than `ChannelBindingOff`, a TLS request whose connection has no recorded certificate is refused with `OnAuthFailed`, and one on a server `ConfigureServer` prepared for a provider without channel binding is refused with `OnServerNotConfigured`.
 - **Clients must send the binding.** Browsers on Windows do. A program that authenticates through SSPI without supplying one is refused in *both* modes, because Windows marks its tokens as coming from a binding-capable client. This package's own `NewNegotiateTransport` sends it, as long as its base transport is an `*http.Transport` (see [channel binding on the client](#authenticated-http-client-channel-binding)).
 - **Verification status.** NTLM enforcement is covered by an automated test against real SSPI over real TLS. Kerberos enforcement has been confirmed against an Active Directory domain controller in all three modes, in one- and multi-leg logins (see [`integration_tests/krb5multileg`](integration_tests/krb5multileg/README.md)): the correct binding is accepted; a missing binding is refused under `ChannelBindingRequired` and accepted under `ChannelBindingWhenSupported`; a missing binding from a client that claims binding support, and a binding for another certificate, are refused under both.
 
@@ -440,6 +454,7 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 | `OnLdapLookupError` | An error occurs during an LDAP search or lookup |
 | `OnInternalError` | The middleware caught itself breaking one of its own internal invariants — a bug in `gwim`, not in the request. `err` is a `*gwim.ContractViolation` naming the check (default: `500 Internal Server Error`) |
 | `OnServerNotConfigured` | The request arrived on an `http.Server` that `ConfigureServer` was not applied to — a mistake in the program, not the request. `err` wraps `gwim.ErrServerNotConfigured` (default: logs once, `500 Internal Server Error`) |
+| `OnTLSRequired` | The request arrived over plain HTTP rather than TLS. It is refused before any challenge is sent; `err` wraps `gwim.ErrTLSRequired` (default: `403 Forbidden`) |
 | `OnGeneralError` | Catch-all: fills in for any of the above handlers that is not explicitly set, except `OnInternalError` and `OnServerNotConfigured`, whose errors carry internal diagnostics and keep their generic 500 defaults unless set explicitly |
 
 If no options are provided, sensible defaults are used (plain-text HTTP error responses).
@@ -468,9 +483,13 @@ handler = http.NewCrossOriginProtection().Handler(handler) // Go 1.25+
 
 `User` returns the account name without its domain, and Windows will authenticate anyone from a domain the server trusts, as well as local accounts on the server. The LDAP provider refuses to match such a user to a same-named account in your directory, but anything that keys on `User` alone cannot tell them apart. Use `WithAllowedDomains` unless only one domain can ever reach you, and restore the domain with the username (`SetIdentity`) when resuming sessions. See the warning under [Authentication](#authentication).
 
+### Plain HTTP
+
+The SSPI middleware refuses every request that did not arrive over TLS, with no opt-out: over plain HTTP anyone on the network path could read the client's Kerberos ticket or NTLM response, and anyone in the middle could rewrite the authenticated request. See [TLS is required](#tls-is-required).
+
 ### Relayed logins
 
-An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. `WithChannelBinding` stops this by tying each login to your TLS certificate; it is off by default. NTLM is the more exposed of the two protocols and is intended here for local development only. [How a Kerberos login works](docs/kerberos-flow.md) shows where the binding is computed on each side and where it is checked.
+An attacker who can make a user's machine authenticate to something the attacker controls can forward that authentication to your server. Channel binding stops this by tying each login to your TLS certificate; it is on by default (`ChannelBindingWhenSupported`), and `WithChannelBinding` changes the mode. NTLM is the more exposed of the two protocols and is intended here for local development only. [How a Kerberos login works](docs/kerberos-flow.md) shows where the binding is computed on each side and where it is checked.
 
 ### Outbound credentials
 
@@ -528,7 +547,7 @@ NTLM tests can be run locally by spawning the test server and the test runner on
     ```
 3.  Run the tests:
     ```powershell
-    go test -tags=integration -v ./integration_tests -server-url http://127.0.0.1:8080 -auth-mode ntlm
+    go test -tags=integration -v ./integration_tests -server-url https://127.0.0.1:8080 -auth-mode ntlm
     ```
 
 ### Running Kerberos Tests
@@ -538,7 +557,7 @@ Kerberos tests require the test server and the test runner to be on **separate m
 1.  Deploy and run `testserver.exe` on Machine A (the "server").
 2.  Run the tests from Machine B (the "client") pointing to Machine A:
     ```powershell
-    go test -tags=integration -v ./integration_tests -server-url http://<machine-a-hostname>:8080 -auth-mode kerberos
+    go test -tags=integration -v ./integration_tests -server-url https://<machine-a-hostname>:8080 -auth-mode kerberos
     ```
 
 ### Multi-leg Kerberos from Linux

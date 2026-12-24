@@ -1,0 +1,68 @@
+{
+  "domain": "corp.gwim.test",
+  "netbios": "CORP",
+  "usersOU": "Staff",
+  "groupsOU": "Groups",
+  "serviceAccount": "svc-gwim",
+
+  "groups": [
+    { "name": "App-Readers", "scope": "DomainLocal" },
+    { "name": "App-Users", "memberOf": ["App-Readers"] },
+    { "name": "App-Admins", "memberOf": ["App-Users"] },
+    { "name": "Ops, East" }
+  ],
+  "bulkGroups": { "prefix": "Bulk-", "count": 120 },
+
+  "users": [
+    {
+      "sam": "alice",
+      "why": "three levels of nested groups, and directory attributes",
+      "displayName": "Alice Example",
+      "mail": "alice@corp.gwim.test",
+      "memberOf": ["App-Admins"],
+      "login": true,
+      "expect": { "found": true, "status": 200, "groups": ["App-Admins", "App-Users", "App-Readers", "Domain Users"], "notGroups": ["Ops, East"] }
+    },
+    {
+      "sam": "bob",
+      "why": "belongs to the outer group but must not gain the inner one",
+      "displayName": "Bob Example",
+      "mail": "bob@corp.gwim.test",
+      "memberOf": ["App-Users", "Ops, East"],
+      "expect": { "found": true, "groups": ["App-Users", "App-Readers", "Ops, East"], "notGroups": ["App-Admins"] }
+    },
+    {
+      "sam": "heavy",
+      "why": "over 100 groups: crosses gwim's SID batch size and makes a large Kerberos token",
+      "displayName": "Heavy Example",
+      "memberOf": [],
+      "bulk": true,
+      "login": true,
+      "expect": { "found": true, "status": 200, "minGroups": 121, "groups": ["Bulk-001", "Bulk-120"], "notGroups": ["App-Users"] }
+    },
+    {
+      "sam": "carol(ext)",
+      "why": "a name that must be escaped in the LDAP filter",
+      "displayName": "Carol Example",
+      "memberOf": [],
+      "expect": { "found": true, "groups": ["Domain Users"], "notGroups": ["App-Users"] }
+    },
+    {
+      "sam": "dave",
+      "why": "disabled account: must be unknown, whatever groups it still has",
+      "displayName": "Dave Example",
+      "memberOf": ["App-Admins"],
+      "disabled": true,
+      "expect": { "found": false }
+    },
+    {
+      "sam": "erin",
+      "why": "valid domain login that lives outside the users OU: 403",
+      "displayName": "Erin Example",
+      "memberOf": ["App-Users"],
+      "outsideOU": true,
+      "login": true,
+      "expect": { "found": false, "status": 403 }
+    }
+  ]
+}

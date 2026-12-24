@@ -533,6 +533,8 @@ go test -tags gwim_contracts -run '^$' -fuzz '^FuzzKerberosAuthnIdentity$' -fuzz
 
 The `integration_tests` package contains client/server tests for both NTLM and Kerberos authentication.
 
+The quickest way to run all of them, in a real Active Directory domain, is the Azure lab: one command builds a domain, runs every suite and deletes it. See [Testing gwim in Azure](docs/azure-testing.md). The sections below run the suites on machines you already have.
+
 ### Running NTLM Tests
 
 NTLM tests can be run locally by spawning the test server and the test runner on the same machine.
@@ -562,7 +564,7 @@ Kerberos tests require the test server and the test runner to be on **separate m
 
 ### Multi-leg Kerberos from Linux
 
-`integration_tests/krb5multileg` drives a gwim server through a Kerberos login that takes two or three HTTP round trips, from a Linux client. It is a separate Go module, so its Kerberos library (`gokrb5`) is a development-only dependency that `gwim` itself never requires. See [its README](integration_tests/krb5multileg/README.md).
+`integration_tests/krb5multileg` drives a gwim server through a Kerberos login that takes two or three HTTP round trips, from a Linux client. It is a separate Go module, so its Kerberos library (`gokrb5`) is a development-only dependency that `gwim` itself never requires. See [its README](integration_tests/krb5multileg/README.md). The Azure lab runs it against all three channel binding modes.
 
 ## Code Coverage
 

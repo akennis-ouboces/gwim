@@ -30,6 +30,11 @@ jobs:
     - name: Test with expensive contract checks
       run: go test -tags gwim_contracts ./...
 
+    # The live suites need a domain (see docs/azure-testing.md), but they must
+    # still compile, or the lab is the first to find out.
+    - name: Vet the integration suites
+      run: go vet -tags integration ./...
+
     # A separate module (development-only gokrb5 dependency). Without a
     # -server-url its live tests skip; the offline protocol tests run.
     - name: Test multi-leg Kerberos client helpers

@@ -107,6 +107,8 @@ On the server:
 
 ## Running
 
+The [Azure lab](../../docs/azure-testing.md) runs these tests from a Linux VM against a gwim server in each channel binding mode, with no setup on your part. To run them against your own domain:
+
 ```sh
 cd integration_tests/krb5multileg
 go test -tags integration -v -count=1 . -args \

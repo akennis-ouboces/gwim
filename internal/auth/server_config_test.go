@@ -19,10 +19,20 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
-// onConn returns r as it would arrive on connection id of a server that
-// ConfigureServer prepared with channel binding off.
+// onConn returns r as it would arrive over TLS on connection id of a server
+// that ConfigureServer prepared with channel binding off.
 func onConn(r *http.Request, id uint64) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), ContextKeyConnID, id))
+	r = r.WithContext(context.WithValue(r.Context(), ContextKeyConnID, id))
+	if r.TLS == nil {
+		r.TLS = &tls.ConnectionState{}
+	}
+	return r
+}
+
+// overTLS returns r as it would arrive over TLS, on no particular server.
+func overTLS(r *http.Request) *http.Request {
+	r.TLS = &tls.ConnectionState{}
+	return r
 }
 
 // onUnboundConn returns r as it would arrive on a server ConfigureServer
@@ -144,13 +154,13 @@ func TestMiddlewares_RefuseUnconfiguredServer(t *testing.T) {
 	}
 	requests := map[string]func(header string) *http.Request{
 		"WithToken": func(header string) *http.Request {
-			r := httptest.NewRequest("GET", "/", nil)
+			r := overTLS(httptest.NewRequest("GET", "/", nil))
 			r.Header.Set(authorization, header)
 			return r
 		},
-		"Anonymous": func(string) *http.Request { return httptest.NewRequest("GET", "/", nil) },
+		"Anonymous": func(string) *http.Request { return overTLS(httptest.NewRequest("GET", "/", nil)) },
 		"RestoredIdentity": func(string) *http.Request {
-			r := httptest.NewRequest("GET", "/", nil)
+			r := overTLS(httptest.NewRequest("GET", "/", nil))
 			return r.WithContext(withIdentity(r.Context(), "alice", "corp"))
 		},
 	}
@@ -195,7 +205,7 @@ func TestOnServerNotConfigured_Fallbacks(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			kp := &mockKerberosProvider{}
 			rr := httptest.NewRecorder()
-			testKerberosAuthn(kp, tt.h, ServerAuthOptions{})(http.NotFoundHandler()).ServeHTTP(rr, httptest.NewRequest("GET", "/", nil))
+			testKerberosAuthn(kp, tt.h, ServerAuthOptions{})(http.NotFoundHandler()).ServeHTTP(rr, overTLS(httptest.NewRequest("GET", "/", nil)))
 			if rr.Code != tt.want {
 				t.Errorf("status %d, want %d", rr.Code, tt.want)
 			}

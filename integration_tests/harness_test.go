@@ -7,6 +7,7 @@
 package integration_tests
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"flag"
 	"fmt"
@@ -22,8 +23,14 @@ var (
 	authMode  = flag.String("auth-mode", "ntlm", "Authentication mode to test (ntlm or kerberos)")
 )
 
+// newClient returns a client for the test server, which serves a
+// certificate it made for the run; the client does not verify it.
+func newClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+}
+
 func testNTLM_Success(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	// 1. Start NTLM handshake (Type 1)
 	sspiClient, err := NewNTLMClient("", "", "")
@@ -98,7 +105,7 @@ func testNTLM_Success(t *testing.T) {
 }
 
 func testNTLM_HalfOpen(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	// Send Type 1 and then just stop. This tests that the server doesn't leak contexts or crash.
 	sspiClient, _ := NewNTLMClient("", "", "")
@@ -122,7 +129,7 @@ func testNTLM_HalfOpen(t *testing.T) {
 }
 
 func testNTLM_Malformed(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	req, _ := http.NewRequest("GET", *serverURL, nil)
 	req.Header.Set("Authorization", "NTLM SGVsbG8gV29ybGQ=") // "Hello World" in base64, not a valid NTLM token
@@ -146,7 +153,7 @@ func testKerberos_Success(t *testing.T) {
 	}
 	defer sspiClient.Release()
 
-	client := &http.Client{}
+	client := newClient()
 
 	// Get target from URL
 	target := strings.TrimPrefix(*serverURL, "http://")
@@ -179,7 +186,7 @@ func testKerberos_Success(t *testing.T) {
 }
 
 func testAuth_InitialUnauthorized(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	req, _ := http.NewRequest("GET", *serverURL, nil)
 	resp, err := client.Do(req)
@@ -215,7 +222,7 @@ func testKerberos_FullSequence(t *testing.T) {
 	}
 	defer sspiClient.Release()
 
-	client := &http.Client{}
+	client := newClient()
 
 	// 1. Bare request
 	req, _ := http.NewRequest("GET", *serverURL, nil)
@@ -265,7 +272,7 @@ func testNTLM_FullSequence(t *testing.T) {
 	}
 	defer sspiClient.Release()
 
-	client := &http.Client{}
+	client := newClient()
 
 	// 1. Bare request
 	req, _ := http.NewRequest("GET", *serverURL, nil)
@@ -338,7 +345,7 @@ func testNTLM_FullSequence(t *testing.T) {
 }
 
 func testNegotiate_Malformed(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	req, _ := http.NewRequest("GET", *serverURL, nil)
 	req.Header.Set("Authorization", "Negotiate SGVsbG8gV29ybGQ=") // "Hello World" in base64
@@ -354,7 +361,7 @@ func testNegotiate_Malformed(t *testing.T) {
 }
 
 func testKerberos_Malformed(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	req, _ := http.NewRequest("GET", *serverURL, nil)
 	req.Header.Set("Authorization", "Kerberos SGVsbG8gV29ybGQ=") // "Hello World" in base64
@@ -372,7 +379,7 @@ func testKerberos_Malformed(t *testing.T) {
 }
 
 func testAuth_InvalidScheme(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	req, _ := http.NewRequest("GET", *serverURL, nil)
 	req.Header.Set("Authorization", "Basic dXNlcjpwYXNz") // user:pass in base64
@@ -388,7 +395,7 @@ func testAuth_InvalidScheme(t *testing.T) {
 }
 
 func testNTLM_Type3First(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	sspiClient, err := NewNTLMClient("", "", "")
 	if err != nil {
@@ -416,7 +423,7 @@ func testNTLM_Type3First(t *testing.T) {
 }
 
 func testNTLM_ClientSendsType2(t *testing.T) {
-	client := &http.Client{}
+	client := newClient()
 
 	req, _ := http.NewRequest("GET", *serverURL, nil)
 	// A basic mock of a Type 2 message
@@ -439,7 +446,7 @@ func testKerberos_HalfOpen(t *testing.T) {
 	}
 	defer sspiClient.Release()
 
-	client := &http.Client{}
+	client := newClient()
 
 	target := strings.TrimPrefix(*serverURL, "http://")
 	target = strings.TrimPrefix(target, "https://")

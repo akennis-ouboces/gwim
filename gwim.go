@@ -53,6 +53,13 @@ type ContractViolation = contract.Violation
 // http.Server that ConfigureServer was not applied to, and was refused.
 var ErrServerNotConfigured = iauth.ErrServerNotConfigured
 
+// ErrTLSRequired is the error AuthErrorHandlers.OnTLSRequired receives: the
+// request reached the authentication middleware over plain HTTP and was
+// refused before any challenge was sent. The middleware only authenticates
+// over TLS that terminates in this process; there is no option to turn this
+// off.
+var ErrTLSRequired = iauth.ErrTLSRequired
+
 // ErrTooManyHandshakes is the error AuthErrorHandlers.OnAuthFailed receives
 // when a login needs a second leg but the SSPIProvider already holds as many
 // half-finished handshakes as WithMaxPendingHandshakes allows, none of them
@@ -306,11 +313,12 @@ func WithMaxPendingHandshakes(n int) SSPIOption {
 type ChannelBindingMode = iauth.ChannelBindingMode
 
 const (
-	// ChannelBindingOff performs no channel binding. This is the default.
+	// ChannelBindingOff performs no channel binding.
 	ChannelBindingOff = iauth.ChannelBindingOff
 	// ChannelBindingWhenSupported rejects a client whose binding is wrong, and
 	// a client that supports channel binding but sent none, while still
-	// accepting clients that predate channel binding altogether.
+	// accepting clients that predate channel binding altogether. This is the
+	// default.
 	ChannelBindingWhenSupported = iauth.ChannelBindingWhenSupported
 	// ChannelBindingRequired rejects every client that does not present the
 	// correct binding.
@@ -322,6 +330,10 @@ const (
 // its Kerberos or NTLM token, which server certificate it was talking to; an
 // authentication captured on some other connection and relayed to this server
 // carries the wrong proof and is refused.
+//
+// Without this option the provider uses ChannelBindingWhenSupported. Pass
+// ChannelBindingOff to turn binding off, for instance when the server's
+// tls.Config cannot meet what binding needs (see ConfigureServer).
 //
 // It needs ConfigureServer applied to the http.Server, and TLS that
 // terminates in this process - behind a TLS-terminating proxy the client is
@@ -356,7 +368,7 @@ type SSPIProvider struct {
 // Credential acquisition happens once here so that any configuration error is
 // surfaced at startup rather than on the first request.
 func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
-	cfg := &sspiConfig{}
+	cfg := &sspiConfig{channelBinding: ChannelBindingWhenSupported}
 	if err := applyOptions(cfg, opts); err != nil {
 		return nil, err
 	}
@@ -1020,11 +1032,19 @@ func GetCertificateFuncExact(certSubject string, store CertStore, refreshThresho
 // SSPI does not finish a Negotiate exchange in one leg. Without it a client
 // would fail only intermittently, which is why it is not left optional.
 //
-// When p was created WithChannelBinding in a mode other than
-// ChannelBindingOff, ConfigureServer also records, for every TLS connection,
-// the certificate the server presented, which channel binding is checked
-// against. The TLSConfig must then use GetCertificate or exactly one entry in
-// Certificates; GetConfigForClient is not supported. TLSConfig.GetCertificate
+// The middleware authenticates only over TLS: a request that arrives over
+// plain HTTP is refused, before any challenge is sent, through
+// AuthErrorHandlers.OnTLSRequired with ErrTLSRequired. TLS must terminate in
+// this process; behind a TLS-terminating proxy every request is refused.
+// To send plain-HTTP visitors to the HTTPS address, serve port 80 from a
+// separate http.Server that only redirects and carries no middleware.
+//
+// Unless p was created WithChannelBinding(ChannelBindingOff), ConfigureServer
+// also records, for every TLS connection, the certificate the server
+// presented, which channel binding is checked against. server.TLSConfig must
+// then be set, and use GetCertificate or exactly one entry in Certificates;
+// GetConfigForClient is not supported, nor is passing the certificate only
+// as files to ListenAndServeTLS or ServeTLS. TLSConfig.GetCertificate
 // is wrapped, and TLS session resumption is switched off on that config,
 // because a resumed handshake presents no certificate to record: every new
 // connection does a full handshake.

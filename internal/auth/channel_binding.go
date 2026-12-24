@@ -24,7 +24,8 @@ import (
 type ChannelBindingMode int
 
 const (
-	// ChannelBindingOff performs no channel binding. This is the default.
+	// ChannelBindingOff performs no channel binding. It is the zero value;
+	// gwim.NewSSPIProvider defaults to ChannelBindingWhenSupported instead.
 	ChannelBindingOff ChannelBindingMode = iota
 	// ChannelBindingWhenSupported rejects a client whose binding is wrong or,
 	// for a client that supports channel binding, absent - but still accepts

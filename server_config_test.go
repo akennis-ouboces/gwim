@@ -56,7 +56,7 @@ func loopbackCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 // the bound provider has no certificates to check against and refuses every
 // request as a configuration mistake, while the unbound one still works.
 func TestConfigureServer_TwoProvidersOnOneServer(t *testing.T) {
-	plain, err := NewSSPIProvider()
+	plain, err := NewSSPIProvider(WithChannelBinding(ChannelBindingOff))
 	if err != nil {
 		t.Fatalf("NewSSPIProvider: %v", err)
 	}

@@ -8,7 +8,9 @@ package gwim
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -133,7 +135,9 @@ func TestMiddlewareRefusesUnconfiguredServer(t *testing.T) {
 		reached := false
 		h := p.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
 		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, httptest.NewRequest("GET", "/", nil))
+		req := httptest.NewRequest("GET", "/", nil)
+		req.TLS = &tls.ConnectionState{}
+		h.ServeHTTP(rr, req)
 		p.Close()
 		if reached || rr.Code != http.StatusInternalServerError || !errors.Is(got, ErrServerNotConfigured) {
 			t.Errorf("ntlm=%v: reached=%v code=%d err=%v; want refused with ErrServerNotConfigured", ntlm, reached, rr.Code, got)
@@ -141,21 +145,28 @@ func TestMiddlewareRefusesUnconfiguredServer(t *testing.T) {
 	}
 }
 
-// On a configured server the middleware gets past the configuration check
-// and challenges an anonymous client as usual.
+// On a configured TLS server the middleware, with its default options,
+// gets past the TLS and configuration checks and challenges an anonymous
+// client as usual.
 func TestMiddlewareChallengesOnConfiguredServer(t *testing.T) {
 	p, err := NewSSPIProvider()
 	if err != nil {
 		t.Fatalf("NewSSPIProvider: %v", err)
 	}
 	defer p.Close()
-	ts := httptest.NewUnstartedServer(p.Middleware(http.NotFoundHandler()))
-	if err := ConfigureServer(ts.Config, p); err != nil {
+	cert, pool := loopbackCert(t)
+	srv := &http.Server{Handler: p.Middleware(http.NotFoundHandler()), TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+	if err := ConfigureServer(srv, p); err != nil {
 		t.Fatalf("ConfigureServer: %v", err)
 	}
-	ts.Start()
-	defer ts.Close()
-	resp, err := http.Get(ts.URL)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.ServeTLS(ln, "", "")
+	defer srv.Close()
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	resp, err := c.Get("https://" + ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

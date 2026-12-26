@@ -290,6 +290,49 @@ func TestGetUserGroupsAbortsBeforeBatchSearchWhenContextDone(t *testing.T) {
 	}
 }
 
+// TestGetUserDirectoryEscapesUsername checks that the username is escaped in
+// the user search filter. Unescaped, a legitimate name such as "carol(ext)"
+// makes the filter invalid, and a crafted one can change what it matches (a
+// bare "*" would match any active user). The Azure lab's carol(ext) account
+// checks the same against a real directory.
+func TestGetUserDirectoryEscapesUsername(t *testing.T) {
+	const suffix = ")(!(userAccountControl:1.2.840.113556.1.4.803:=2)))"
+	tests := []struct {
+		username string
+		want     string
+	}{
+		{"carol(ext)", `(&(sAMAccountName=carol\28ext\29` + suffix},
+		{"*", `(&(sAMAccountName=\2a` + suffix},
+		{"x)(objectClass=*", `(&(sAMAccountName=x\29\28objectClass=\2a` + suffix},
+		{`back\slash`, `(&(sAMAccountName=back\5cslash` + suffix},
+		{"nul\x00byte", `(&(sAMAccountName=nul\00byte` + suffix},
+	}
+	for _, tt := range tests {
+		t.Run(tt.username, func(t *testing.T) {
+			var filter string
+			m := &mockLdapClient{
+				SearchFunc: func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+					if req.BaseDN == "OU=Users,DC=example,DC=com" {
+						filter = req.Filter
+					}
+					// No such user: the lookup stops after the user search.
+					return &ldap.SearchResult{}, nil
+				},
+			}
+			// The error (an unknown user) does not matter here, only the filter sent.
+			_, _ = getUserDirectory(context.Background(), m, LdapServerInfo{UsersDN: "OU=Users,DC=example,DC=com"}, tt.username)
+
+			if filter != tt.want {
+				t.Errorf("user search filter = %q, want %q", filter, tt.want)
+			}
+			// The mock accepts any string; a real server must be able to parse it.
+			if _, err := ldap.CompileFilter(filter); err != nil {
+				t.Errorf("user search filter %q does not compile: %v", filter, err)
+			}
+		})
+	}
+}
+
 func TestLdapGroupProvider(t *testing.T) {
 	const wantTimeout = 5 * time.Second
 

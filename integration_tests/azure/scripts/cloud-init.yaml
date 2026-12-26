@@ -1,0 +1,6 @@
+#cloud-config
+# lnx01 is not joined to the domain. It only needs kinit.
+package_update: true
+packages:
+  - krb5-user
+  - jq

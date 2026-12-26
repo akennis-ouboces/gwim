@@ -1,0 +1,674 @@
+# Testing gwim in Azure
+
+gwim's most important behaviour only exists inside a Windows domain: Kerberos
+tickets, SPNs, LDAP group lookups and channel binding. This lab builds a small,
+real Active Directory domain in Azure, runs the integration tests in it, and
+deletes it.
+
+- [Overview](#overview)
+- [Quick start](#quick-start)
+- [Cost and cleanup](#cost-and-cleanup)
+- [How the test stack works](#how-the-test-stack-works): what runs on which machine, and why
+- [How the script works](#how-the-script-works): what `gwim-it.ps1` does, step by step
+- [Running in GitHub Actions](#running-in-github-actions)
+- [Adding tests and suites](#adding-tests-and-suites)
+- [Troubleshooting](#troubleshooting)
+
+Everything described here lives in
+[`integration_tests/azure`](../integration_tests/azure). The other ways to run
+the integration tests, on machines you already have, are in the
+[main README](../README.md#integration-testing).
+
+## Overview
+
+```mermaid
+flowchart LR
+    dev["Your machine<br/>gwim-it.ps1"]
+    subgraph rg["Resource group gwim-it-NAME"]
+        blob[("Storage account<br/>binaries in, logs out")]
+        subgraph net["Private network 10.10.0.0/24"]
+            dc["dc01<br/>AD, DNS, LDAPS"]
+            web["web01<br/>gwim servers"]
+            cli["cli01<br/>Windows tests"]
+            lnx["lnx01<br/>Linux tests"]
+        end
+    end
+    dev -->|"Bicep and Run Command"| net
+    dev <--> blob
+    blob <--> net
+    cli -->|"NTLM and Kerberos"| web
+    lnx -->|"multi-leg Kerberos"| web
+    web -->|"LDAPS"| dc
+    cli -->|"tickets and LDAPS"| dc
+    lnx -->|"tickets"| dc
+```
+
+Four virtual machines make up the lab. [Bicep](../integration_tests/azure/infra)
+templates describe the Azure resources, PowerShell and Bash
+[scripts](../integration_tests/azure/scripts) configure the machines, and
+[`gwim-it.ps1`](../integration_tests/azure/gwim-it.ps1) runs it all.
+
+The design follows from a few goals:
+
+| Goal | How it is met |
+|---|---|
+| Test the real thing | A real forest, real SSPI and real tickets. Entra ID offers no SPNs or LDAP for a server like gwim, so it cannot stand in |
+| Cost nothing when idle | Everything is in one resource group, and teardown deletes the group |
+| Test uncommitted code | Binaries are built from your working copy and uploaded |
+| Expose nothing | No VM has a public address or an open inbound port |
+| Never pass by accident | A skipped test counts as a failure |
+
+## Quick start
+
+**You need**
+
+- An Azure subscription that is not a free trial, on which you are Owner or
+  Contributor. Free trials are limited to 4 vCPUs.
+- Quota for 8 vCPUs in one region, both in total and for the VM family: four
+  VMs of 2 vCPUs each. The default size, `Standard_D2as_v4`, is in the DASv4
+  family.
+- PowerShell 7.2 or later, Go, and the Azure CLI.
+
+**Run everything once**
+
+```powershell
+az login
+cd integration_tests/azure
+./gwim-it.ps1 all
+```
+
+`all` builds the lab, runs the tests, and deletes the lab even if something
+failed.
+
+**Work on a change**
+
+```powershell
+./gwim-it.ps1 up      # once
+./gwim-it.ps1 test    # after every edit
+./gwim-it.ps1 down    # when you finish
+```
+
+A successful run looks like this:
+
+```text
+  cli01: PASS ntlm             passed=9 skipped=0 exit=0
+  cli01: PASS kerberos         passed=8 skipped=0 exit=0
+  ...
+[01:55] All suites passed
+```
+
+Each suite's full log is downloaded to `results/<name>/results/<suite>.log`, in
+`integration_tests/azure`.
+
+> [!IMPORTANT]
+> The lab costs money until `down` finishes. Shutting down the VMs or closing
+> the terminal does not stop the billing. See [Cost and cleanup](#cost-and-cleanup).
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-Name` | `dev` | Names the lab, so several can exist at once. Pass the same name to every command |
+| `-Location` | `westus3` | The Azure region. Used by `up` and `all` only |
+| `-VmSize` | `Standard_D2as_v4` | The size of all four VMs. Used by `up` and `all` only |
+| `-Hours` | `4` | Set by `up` and `all`: how old the lab may get before `reap` deletes it |
+
+The defaults are in the `param` block at the top of `gwim-it.ps1`, and are what
+the lab is tested with. If Azure refuses the size or region, see
+[Troubleshooting](#troubleshooting).
+
+**How long it takes** (one run, December 2026)
+
+| Step | Time |
+|---|---|
+| Network, storage and VMs | 3:15 |
+| Build and upload the binaries | 0:40 |
+| Create the forest | 5:40 |
+| Create users and groups, including the wait for AD to start | 5:40 |
+| Join the domain | 1:45 |
+| Start the servers | 0:45 |
+| **`up`, in total** | **about 18 minutes** |
+| **`test`** | **about 2 minutes** |
+
+## Cost and cleanup
+
+The lab costs about $0.70 an hour while it is up, at list prices in December
+2026, and the four VMs are most of that. Prices differ by region and size, so
+check the [Azure pricing calculator](https://azure.microsoft.com/pricing/calculator/)
+for yours.
+
+Nothing bills once the lab is down. Everything is in one resource group,
+`gwim-it-<name>`, and `down` deletes that group and checks that it is gone.
+There is no Key Vault, log workspace, saved image or Terraform state to leave
+behind. Azure may create its own free `NetworkWatcherRG`.
+
+Stopping the VMs is not enough, because the disks and the NAT gateway still
+bill. If a lab is forgotten, `./gwim-it.ps1 reap` deletes every lab whose
+`-Hours` have run out, whoever created it. The
+[GitHub workflow](#running-in-github-actions) runs `reap` every two hours.
+[Interrupted runs](#interrupted-runs) explains how a cancelled run is cleaned
+up.
+
+## How the test stack works
+
+### The machines
+
+| VM | Address | System | Job |
+|---|---|---|---|
+| `dc01` | 10.10.0.4 | Windows Server 2022 Core | Domain controller for `corp.gwim.test` (NetBIOS name `CORP`): Kerberos KDC, DNS, LDAPS |
+| `web01` | 10.10.0.5 | Windows Server 2022 Core | Domain member. Runs the gwim servers |
+| `cli01` | 10.10.0.6 | Windows Server 2022 Core | Domain member. Runs the Windows test suites |
+| `lnx01` | 10.10.0.7 | Ubuntu 24.04 | Not in the domain. Runs the `krb5multileg` suites |
+
+**Why the client and server are separate machines.** When a Windows client logs
+in to a server on its own machine, Windows uses NTLM instead of Kerberos. The
+Kerberos tests would never test Kerberos.
+
+**Why there is a Linux client.** Windows clients almost always finish a Kerberos
+login in one round trip. `krb5multileg` builds its own tokens to force more,
+and to send wrong or missing channel bindings. See
+[its README](../integration_tests/krb5multileg/README.md).
+
+### The servers on web01
+
+Five servers run side by side, so no test has to restart one in another mode.
+
+| Port | Program | Authentication | Channel binding | LDAP |
+|---|---|---|---|---|
+| 8080 | `testserver` | NTLM | off | no |
+| 8081 | `testserver` | Kerberos | off | no |
+| 8443 | `min-win-server` | Kerberos | required | yes |
+| 8444 | `min-win-server` | Kerberos | when supported | yes |
+| 8445 | `min-win-server` | Kerberos | off | yes |
+
+All five serve HTTPS only, because gwim refuses to authenticate over plain
+HTTP. `min-win-server` uses `web01`'s certificate (see
+[Certificates](#certificates)). `testserver` makes a self-signed certificate
+each time it starts, which the `ntlm` and `kerberos` suites do not verify.
+
+They all run as the domain account `CORP\svc-gwim`, not as the machine:
+
+- The SPN `HTTP/web01.corp.gwim.test` belongs to that account, so only a process
+  running as it can decrypt the tickets clients send.
+- The LDAP provider binds to the directory as the account its process runs as.
+- The account is set to use AES keys, which the `krb5multileg` tests need.
+
+### Certificates
+
+`dc01` creates a throwaway root certificate and uses it to sign one certificate
+for LDAPS and one for `web01`. The root is installed as trusted on all three
+Windows machines and handed to the Linux tests as a file, so every client
+verifies TLS properly.
+
+`web01`'s private key is stored in a CNG key provider, because gwim cannot load
+keys from the older CryptoAPI providers, and `svc-gwim` is given read access to
+it.
+
+### Accounts and groups
+
+All test accounts are defined in
+[`directory.json`](../integration_tests/azure/directory.json). It is read twice:
+once to create the accounts, and again by the tests, which compare what gwim
+reports with each account's `expect` block.
+
+| Account | What it covers |
+|---|---|
+| `alice` | Groups nested three deep, and the `mail` and `displayName` attributes |
+| `bob` | Membership of an outer group without the inner one, and a group with a comma in its name |
+| `heavy` | 120 groups: more than gwim looks up in one batch of 100, and a large Kerberos ticket |
+| `carol(ext)` | A name that must be escaped in an LDAP filter |
+| `dave` | A disabled account, which gwim must report as unknown |
+| `erin` | A valid login from outside the users OU, which must get a 403 |
+
+`alice`, `heavy` and `erin` have `"login": true`: the directory suite also runs
+as each of them.
+
+### The suites
+
+| Suite | Runs on, as | Server port | Test code |
+|---|---|---|---|
+| `ntlm` | `cli01`, alice | 8080 | [`integration_tests`](../integration_tests) |
+| `kerberos` | `cli01`, alice | 8081 | [`integration_tests`](../integration_tests) |
+| `directory-alice`, `-heavy`, `-erin` | `cli01`, that user | 8443 | [`integration_tests/directory`](../integration_tests/directory) |
+| `multileg-required` | `lnx01`, with alice's ticket | 8443 | [`integration_tests/krb5multileg`](../integration_tests/krb5multileg) |
+| `multileg-when-supported` | `lnx01`, with alice's ticket | 8444 | same |
+| `multileg-off` | `lnx01`, with alice's ticket | 8445 | same |
+
+Every test in these suites talks to the lab. Two kinds of test are left out on
+purpose:
+
+- `krb5multileg`'s offline tests, which check its own encoding and crypto with
+  simulated tokens. `run-linux.sh` lists them in `-test.skip`, and `go.yml`
+  runs them on every push.
+- The certificate store tests in
+  [`internal/cert`](../internal/cert/cert_integration_test.go). They call the
+  real Windows store but need no domain, so `go.yml` runs them on every push.
+  The lab still loads a real certificate from the store: `min-win-server`
+  cannot start without `web01`'s.
+
+[`integration-test-backlog.md`](../integration-test-backlog.md) lists what the
+suites do not cover yet.
+
+A directory suite does two kinds of check. It calls `LDAPProvider` directly for
+every account, including those that cannot log in. Then it logs in to the server
+as the user it runs as, using gwim's own client with mutual authentication and
+channel binding, and checks the status and groups that come back.
+
+### What happens in one Kerberos login
+
+Take `directory-alice`:
+
+1. A scheduled task on `cli01` starts the test as `CORP\alice`. The logon gives
+   the process alice's Kerberos credentials.
+2. gwim's client asks `dc01` for a ticket for `HTTP/web01.corp.gwim.test`.
+3. It opens a TLS connection to port 8443 and sends the ticket, bound to the
+   server's certificate.
+4. The server, running as `svc-gwim`, has Windows verify the ticket and the
+   binding.
+5. gwim's LDAP middleware connects to `dc01` over LDAPS as `svc-gwim` and looks
+   up alice's groups.
+6. The server returns a page listing them, and the test compares the list with
+   `directory.json`.
+
+### Network access
+
+The VMs have no public addresses, and nothing on the internet can open a
+connection to them. A NAT gateway gives them outbound access, which they need to
+reach the storage account and, on `lnx01`, the Ubuntu package servers.
+
+All four machines start with Azure's DNS, so they can boot at once before the
+domain exists. Joining the domain switches `web01` and `cli01` to `dc01`, which
+forwards other names to Azure. `lnx01` uses entries in `/etc/hosts` instead.
+
+### Secrets
+
+Each lab gets one random password, used for the VMs' administrator and for
+every account in the domain. It is kept in `.lab/<name>.json`, which git
+ignores, until `down`. It reaches Azure through an environment variable that
+`infra/main.bicepparam` reads, and the VM scripts as a protected Run Command
+parameter, so it never appears in a file in the repository or on a command
+line. In GitHub Actions it is also masked in the log.
+
+## How the script works
+
+### Files
+
+| Path in `integration_tests/azure` | Purpose |
+|---|---|
+| `gwim-it.ps1` | The only script you run |
+| `directory.json` | Accounts, groups and expected results |
+| `infra/main.bicep` | Creates the resource group |
+| `infra/lab.bicep` | Everything inside it: network, storage, VMs |
+| `infra/main.bicepparam` | Reads the parameters from environment variables |
+| `scripts/common.ps1` | Helpers, added to the start of every Windows script |
+| `scripts/promote-dc.ps1`, `configure-dc.ps1` | Set up `dc01` |
+| `scripts/join.ps1` | Joins `web01` and `cli01` to the domain |
+| `scripts/configure-web.ps1` | Starts the servers |
+| `scripts/run-windows.ps1`, `run-linux.sh` | Run the suites |
+| `scripts/cloud-init.yaml` | Installs `kinit` and `jq` on `lnx01` |
+
+### Running scripts on the VMs
+
+The script never connects to a VM. It gives each script to Azure's managed Run
+Command, and the agent inside the VM runs it as `SYSTEM` (`root` on Linux). The
+script then polls Azure until it finishes, and prints its output. Azure returns
+only the last 4 KB, which is why full logs go through the storage account.
+
+Every script receives one protected parameter, `CONFIG`: base64 JSON with the
+storage address, an access token for it that lasts two hours, the lab's
+password, and the addresses of `dc01` and `web01`. Those addresses are fixed in
+`infra/lab.bicep` and repeated at the top of `gwim-it.ps1`, so change both
+together.
+
+Once a script's output has been read, its Run Command is deleted. Azure allows
+only a few on each VM, and every call creates a new one.
+
+### `up`
+
+1. **Check.** Stop if a lab with this name exists.
+2. **Deploy.** Generate a random password and deploy the Bicep templates. The
+   four VMs are created in parallel. The password and storage account name are
+   saved in `.lab/<name>.json`, which git ignores.
+3. **Build.** Cross-compile the servers and tests on your machine and upload
+   them with `directory.json`. The VMs need neither Go nor your source.
+4. **Create the forest.** `promote-dc.ps1` makes the certificates, then promotes
+   `dc01` to a domain controller. The certificates come first so that LDAPS has
+   one when `dc01` restarts.
+5. **Create the accounts.** After the restart, `configure-dc.ps1` waits for
+   Active Directory, creates everything in `directory.json` plus `svc-gwim`, and
+   checks that LDAPS works.
+6. **Join.** `web01` and `cli01` join the domain in parallel, then restart.
+7. **Start the servers.** `configure-web.ps1` installs the certificate, opens
+   the firewall, starts the five servers, and waits until all are listening.
+
+The script restarts the VMs itself between steps. A script that restarted its
+own VM could be cut off before reporting its result.
+
+### `test`
+
+1. Rebuild and upload every binary and `directory.json`.
+2. Run `configure-web.ps1` again. It stops the old servers and starts the new
+   ones.
+3. Run `run-windows.ps1` and `run-linux.sh` at the same time.
+4. Download the logs to `results/<name>/results/<suite>.log`.
+5. Fail if any suite failed.
+
+`test` uses the state file that `up` saved, so run both from the same folder on
+the same computer.
+
+### Running as a domain user
+
+A Run Command script runs as `SYSTEM`, but the servers and tests must run as
+domain users. `Start-AsDomainUser` in `common.ps1` does this with a scheduled
+task that has the user's password: Windows then performs a full logon, with
+real Kerberos credentials. Output goes to `C:\gwim\logs\<name>.log`, and the
+exit code to `<name>.exit`.
+
+### Deciding whether a suite passed
+
+A suite passes only if all three of these hold:
+
+- its exit code is 0;
+- at least one test passed;
+- no test was skipped.
+
+The last rule matters because gwim's Kerberos tests skip themselves when they
+cannot get a ticket. That is helpful on a laptop, but here it would make a
+broken lab look healthy.
+
+### `down`, `all` and `reap`
+
+- `down` cancels the lab's deployment if it is still running, deletes the
+  resource group, waits until it is gone, and removes the local state. Logs in
+  `results/` are kept.
+- `all` is `up`, `test` and `down`. The teardown runs even after a failure.
+- `reap` deletes every lab in the subscription that has outlived its `-Hours`,
+  whoever created it, the same way `down` does. It is a safety net for
+  forgotten labs, and only acts when it is run. It finds labs by their
+  `purpose=gwim-it` tag, and leaves alone, with a warning, any such group that
+  has no `expires` tag. A group it cannot delete does not stop it from deleting
+  the others. See [Cost and cleanup](#cost-and-cleanup).
+
+### Interrupted runs
+
+Stopping `gwim-it.ps1` part way, with Ctrl+C or by cancelling a GitHub job,
+can leave a lab behind. Three things keep that from lasting:
+
+- **A deployment keeps running in Azure after `az` is stopped**, and may not
+  have created the resource group yet. Deleting only the group could leave a
+  lab that the deployment builds afterwards. So `down` and `reap` first cancel
+  the deployment, which has the same name as the group, and wait for it to
+  stop. If they can't confirm it stopped within ten minutes, because lookups
+  or the cancel keep failing, they delete the group anyway, since that ends
+  the cost, and then check the deployment once more. If it still may be
+  running, they fail rather than report the lab gone: run `down` again later.
+  A group the deployment builds again keeps its `expires` tag, so `reap`
+  deletes it.
+- **A teardown may already be under way.** `all` deletes the lab in a `finally`
+  block, which runs on Ctrl+C. But a cancelled GitHub step is killed within
+  seconds, long before the deletion finishes. A deletion that was requested
+  keeps going in Azure. `down` sees a group in the `Deleting` state and waits
+  for it instead of deleting it again.
+- **Every lab expires.** The resource group is created with its
+  `purpose=gwim-it` and `expires` tags in one step, so even a half-built lab
+  has them, and `reap` deletes it once it expires.
+
+After an interrupted local run, run `down` with the same `-Name`. Nothing else
+is needed.
+
+## Running in GitHub Actions
+
+[`.github/workflows/azure-integration.yml`](../.github/workflows/azure-integration.yml)
+has two jobs:
+
+- **test** runs `all` when started by hand (**Actions > Azure integration > Run
+  workflow**), with a lab named after the run, and uploads the logs as an
+  artifact.
+- **reap** runs `reap` every two hours. It is skipped until the setup below is
+  done.
+
+The test job is arranged so that a cancelled, stuck or timed-out run still
+deletes its lab:
+
+| Safeguard | What it handles |
+|---|---|
+| `all` has a 90-minute step limit, inside the job's 120 minutes | A hang stops that step, not the whole job, so the cleanup steps still get the remaining time |
+| A second Azure login, then `down` again, both with `if: always()` | A cancelled or timed-out step. The first login cannot be renewed after GitHub's token behind it expires, which a long run may outlast |
+| The lab expires after 3 hours (`-Hours 3`), longer than the job can run | A job whose cleanup steps never ran, for example because its runner was lost. `reap` deletes the lab within two hours after it expires |
+
+A retried run gets a new lab name, so it never cleans up after the attempt
+before it; the steps above and `reap` do that.
+
+The workflow logs in to Azure with OIDC, so no secret is stored in GitHub. Its
+actions are pinned to commits, because the job can create and delete resources
+across the subscription.
+
+**One-time setup**, in PowerShell:
+
+```powershell
+$sub = az account show --query id -o tsv
+$app = az ad app create --display-name gwim-it --query appId -o tsv
+az ad sp create --id $app
+az role assignment create --assignee $app --role Contributor --scope "/subscriptions/$sub"
+@{
+    name      = 'github'
+    issuer    = 'https://token.actions.githubusercontent.com'
+    subject   = 'repo:akennis/gwim:environment:azure-integration'
+    audiences = @('api://AzureADTokenExchange')
+} | ConvertTo-Json | Set-Content cred.json
+az ad app federated-credential create --id $app --parameters '@cred.json'
+Remove-Item cred.json
+```
+
+Then create the `azure-integration` environment in the repository, limit it to
+the `main` branch, and add the variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`
+and `AZURE_SUBSCRIPTION_ID`. Contributor covers the whole subscription because
+each run creates a resource group, so prefer a subscription used only for
+tests.
+
+## Adding tests and suites
+
+### What needs a new lab
+
+`test` picks up most changes. The rest take effect only when a lab is built.
+
+| You changed | Run |
+|---|---|
+| gwim, a server, or test code | `test` |
+| An `expect` block in `directory.json` | `test` |
+| `run-windows.ps1`, `run-linux.sh`, `configure-web.ps1` | `test` |
+| The list of ports in `configure-web.ps1` | `down`, then `up` (the firewall rule is created once) |
+| An account or group in `directory.json` | `down`, then `up` |
+| Anything in `infra/`, or any other script | `down`, then `up` |
+
+### Rules for tests that run here
+
+- **Test against the lab.** A test that needs no domain, server or directory
+  is a unit test: put it where `go test ./...` runs it on every push.
+- **Do not skip.** Use `t.Fatal` when something the test needs is missing.
+- **Tag the file** `//go:build integration`, or `windows && integration` if it
+  imports gwim, so that a plain `go test ./...` ignores it.
+- **Take addresses as flags**, such as `-server-url`. Do not hard-code them.
+- **Expect an ordinary user.** Windows tests run without administrator rights,
+  in `C:\gwim`, and can write only to `C:\gwim\logs`.
+- **Finish within 5 minutes.** A Windows suite is stopped after that.
+
+### Add a test to an existing suite
+
+| Suite | What to do |
+|---|---|
+| `directory-*` | Add a `Test...` function to `integration_tests/directory`. It runs once for each login user |
+| `multileg-*` | Add a `Test...` function to `integration_tests/krb5multileg`, in a file tagged `integration`. It runs in all three binding modes. A test that needs no server belongs in an untagged file instead, and its name goes in the `offline` list in `run-linux.sh` |
+| `ntlm`, `kerberos` | Write the function in `harness_test.go`, then add a `t.Run` line for it to `TestAuthn` in `main_test.go`: in the matching `case`, or above the `switch` for both |
+
+Then run `./gwim-it.ps1 test`.
+
+### Add an account or group
+
+Usually this needs no new code: describe the account and what gwim should say
+about it in `directory.json`.
+
+```json
+{
+  "sam": "frank",
+  "why": "one line saying what this account covers",
+  "displayName": "Frank Example",
+  "mail": "frank@corp.gwim.test",
+  "memberOf": ["App-Users"],
+  "login": true,
+  "expect": {
+    "found": true,
+    "status": 200,
+    "groups": ["App-Users", "App-Readers"],
+    "notGroups": ["App-Admins"]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `sam` | Logon name, at most 20 characters |
+| `displayName` | Also the account's name in the directory, so it must be unique |
+| `memberOf` | Direct groups only. Always include it, even if empty |
+| `mail` | Optional |
+| `login` | Also run the directory suite as this user, as `directory-<sam>`. Use only letters, digits and hyphens in `sam` |
+| `bulk` | Add the account to all the `bulkGroups` |
+| `disabled` | Create the account disabled |
+| `outsideOU` | Create it outside the OU that gwim searches |
+| `expect.found` | Whether gwim should find the account |
+| `expect.status` | HTTP status when it logs in. Required with `login` |
+| `expect.groups`, `expect.notGroups` | Groups gwim must, and must not, report. Include inherited ones |
+| `expect.minGroups` | The fewest groups gwim may report |
+
+A new group goes in `groups`, with `memberOf` to nest it in others. Its scope is
+`Global` unless you set `scope`; a global group cannot contain a domain local
+one.
+
+Rebuild the lab afterwards with `down` and `up`.
+
+### Add a new Windows suite
+
+This example adds a suite called `challenge`. It checks that a client with no
+credentials is refused and is offered Kerberos.
+
+**1. Write the test**, in `integration_tests/challenge/challenge_test.go`:
+
+```go
+//go:build integration
+
+package challenge
+
+import (
+	"flag"
+	"net/http"
+	"testing"
+)
+
+var serverURL = flag.String("server-url", "", "URL of a gwim server in Kerberos mode")
+
+func TestAnonymousIsChallenged(t *testing.T) {
+	if *serverURL == "" {
+		t.Fatal("-server-url is required")
+	}
+	resp, err := http.Get(*serverURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401", resp.StatusCode)
+	}
+	if got := resp.Header.Get("WWW-Authenticate"); got != "Negotiate" {
+		t.Errorf("WWW-Authenticate %q, want Negotiate", got)
+	}
+}
+```
+
+**2. Build it.** In `gwim-it.ps1`, add a line to `$builds` in `Build-Binaries`:
+
+```powershell
+@{ os = 'windows'; dir = '.'; out = 'challenge.test.exe'; pkg = './integration_tests/challenge'; go = $integration }
+```
+
+**3. Run it.** In `scripts/run-windows.ps1`, add the name to the download list:
+
+```powershell
+foreach ($exe in 'integration', 'directory', 'challenge') { $null = Get-Blob "bin/$exe.test.exe" }
+```
+
+and add the suite to `$suites`:
+
+```powershell
+@{ name = 'challenge'; user = 'alice'; run = "challenge.test.exe $go -server-url https://${webFqdn}:8443/" }
+```
+
+`name` must be unique, because it also names the log and the scheduled task.
+`user` can be any enabled account in `directory.json`. `run` is placed in a
+batch file, so write a literal `%` as `%%`.
+
+**4. Run** `./gwim-it.ps1 test`. The new suite appears in the output, and its log
+in `results/<name>/results/`.
+
+### Add a new Linux suite
+
+To run `krb5multileg` in another configuration, add a line next to the other
+`run` lines in `scripts/run-linux.sh`, giving the port and the server's binding
+mode:
+
+```bash
+run 8446 required
+```
+
+The mode also names the suite and its log, so if you use one twice, change `run`
+to take a separate name.
+
+For a different test program:
+
+1. Add it to `$builds` in `gwim-it.ps1`, with `os = 'linux'`.
+2. In `run-linux.sh`, `fetch` it and `chmod +x` it, as is done for
+   `krb5multileg.test`.
+3. Run it the way the `run` function does. Keep the check for skips and the
+   upload to `results/`, and set `failed=1` if it fails.
+
+If it needs another Ubuntu package, add that to `cloud-init.yaml` and rebuild
+the lab.
+
+### Add a server or a server mode
+
+Add a line to `$servers` in `scripts/configure-web.ps1`:
+
+```powershell
+@{ port = 8446; run = "$secure -server-addr :8446 -channel-binding required -your-new-flag" }
+```
+
+`$secure` holds the certificate and LDAP options for `min-win-server`. A new
+port needs a new lab, because of the firewall rule.
+
+For a new server program, make three more changes:
+
+- add it to `$builds` in `gwim-it.ps1`;
+- download it with `Get-Blob` in `configure-web.ps1`;
+- add its process name to both `Get-Process` calls there, or its file will be
+  locked on the next `test`.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `QuotaExceeded`, or the size is not offered | The region or VM family has too little quota. Request more under **Quotas > Compute** in the portal, or pass another `-VmSize` or `-Location` |
+| `already exists; run 'down' first` | An earlier lab, possibly half built. Run `down` |
+| `no lab named ... was started from here` | The state file is missing. Use the folder and `-Name` you ran `up` with, or run `down` and `up` again |
+| A suite reports `skipped=1` or more | Usually no Kerberos ticket. The log gives the reason |
+| A suite reports `exit=timeout` | It ran for more than 5 minutes |
+| `up` failed partway, or was interrupted | The lab still costs money. Run `down`: it also stops a deployment that is still running. See [Interrupted runs](#interrupted-runs) |
+| `... is already being deleted; waiting` | An earlier teardown was interrupted after it asked Azure to delete the group. `down` waits for that deletion to finish |
+| `dc01: WARNING: ... No static IP addresses were found on this computer`, while the forest is created | Expected, and harmless. Each VM's address is fixed on its Azure network interface (in `infra/lab.bicep`), and Azure's DHCP always hands out that address; Windows checks only its own adapter settings, so it cannot tell. Do not set a static address inside Windows: on an Azure VM that can cut it off from the network, and with it Run Command |
+
+**Logs.** Test logs are in `results/<name>/results/`. Server logs stay on
+`web01`, named by port. To read one while the lab is up:
+
+```powershell
+az vm run-command invoke -g gwim-it-dev -n web01 --command-id RunPowerShellScript `
+    --scripts "Get-Content C:\gwim\logs\server-8443.log -Tail 50" --query "value[0].message" -o tsv
+```

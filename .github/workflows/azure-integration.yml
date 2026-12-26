@@ -1,0 +1,86 @@
+# Runs the integration tests in a throwaway Active Directory lab in Azure.
+# One-time setup: docs/azure-testing.md#running-in-github-actions. Actions are
+# pinned to commits because this job can create and delete Azure resources.
+name: Azure integration
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Only deletes labs that were left behind. Often, so that one costs little.
+    - cron: '17 */2 * * *'
+
+permissions:
+  contents: read
+  id-token: write # Azure login without a stored secret
+
+env:
+  LAB: ci-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: azure-integration
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: integration_tests/azure
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.25'
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # Cleanup must not depend on the job's own end. A hang stops this step,
+      # not the job, which leaves the steps below the rest of the job's 120
+      # minutes. If even they are cut off, "reap" deletes the lab: it expires
+      # after 3 hours, longer than this job can run.
+      - name: Stand up, test, tear down
+        timeout-minutes: 90
+        run: ./gwim-it.ps1 all -Name $env:LAB -Hours 3
+      # Log in again: the first login cannot be renewed once GitHub's token
+      # behind it expires, which a long run may outlast.
+      - name: Log in to Azure again for the teardown
+        if: always()
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # Also cancels the deployment if "up" was interrupted while it ran.
+      - name: Tear down again, in case the run was cancelled or timed out
+        if: always()
+        timeout-minutes: 25
+        run: ./gwim-it.ps1 down -Name $env:LAB
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: logs
+          path: integration_tests/azure/results/
+          if-no-files-found: ignore
+
+  reap:
+    # Skipped until the one-time setup is done, so a copy of the repository
+    # without it does not fail on every schedule.
+    if: github.event_name == 'schedule' && vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    environment: azure-integration
+    timeout-minutes: 60
+    # A slow deletion must not overlap the next scheduled run.
+    concurrency:
+      group: azure-integration-reap
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - shell: pwsh
+        run: ./integration_tests/azure/gwim-it.ps1 reap

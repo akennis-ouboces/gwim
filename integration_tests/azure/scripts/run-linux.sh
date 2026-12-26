@@ -44,10 +44,16 @@ EOF
 export KRB5_CONFIG=$PWD/krb5.conf KRB5CCNAME=FILE:$PWD/ccache
 kinit "alice@$realm" <<<"$password" >/dev/null
 
+# These tests need no server: they check the client's own encoding and crypto
+# with simulated tokens. go.yml runs them on every push, so leave them out here
+# and let "passed" count only tests that talk to the lab. A new live test runs
+# without any change to this list.
+offline='^(TestAcceptResponse_ChecksAPRep|TestAcceptResponse_RefusesForgedAPRep|TestMechListMIC_BothDirections|TestAPReq_AssertsBinding|TestNegTokenInit_ParsesWithGokrb5|TestNegTokenResp_RoundTrip|TestKRB5MechToken_RoundTrip|TestChannelBindingHash|TestTLSServerEndPoint_UsesSHA256ForSHA1)$'
+
 failed=0
 run() { # port mode
   local log="multileg-$2.log" code=0 verdict=PASS passes skips
-  ./krb5multileg.test -test.v -test.count=1 -server-url "https://web01.$domain:$1/" \
+  ./krb5multileg.test -test.v -test.count=1 -test.skip "$offline" -server-url "https://web01.$domain:$1/" \
     -ca-file root.pem -server-channel-binding "$2" >"$log" 2>&1 || code=$?
   passes=$(grep -c -- '--- PASS' "$log" || true)
   skips=$(grep -c -- '--- SKIP' "$log" || true)

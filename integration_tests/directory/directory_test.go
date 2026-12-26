@@ -117,17 +117,28 @@ func checkGroups(t *testing.T, dns []string, a account) {
 	}
 }
 
+// lookupTimeout bounds one direct lookup. It only stops a hang: a lookup in the
+// lab takes about 10ms, and each LDAP operation in it already times out after
+// gwim.DefaultLdapTimeout.
+const lookupTimeout = 30 * time.Second
+
+// lookupContext gives each lookup a deadline of its own, so a hang is reported
+// against the lookup that hung rather than the ones after it.
+func lookupContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 // TestGroups looks every account up directly, including those that cannot log
 // in.
 func TestGroups(t *testing.T) {
 	f := loadFixture(t)
 	p := newProvider(t, f)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 
 	for _, a := range f.Users {
 		t.Run(a.Sam, func(t *testing.T) {
-			groups, err := p.Groups(ctx, a.Sam)
+			groups, err := p.Groups(lookupContext(t), a.Sam)
 			if !a.Expect.Found {
 				if !errors.Is(err, gwim.ErrUserNotFound) {
 					t.Fatalf("groups %q, error %v; want ErrUserNotFound", groups, err)
@@ -142,12 +153,12 @@ func TestGroups(t *testing.T) {
 	}
 
 	t.Run("no such account", func(t *testing.T) {
-		if _, err := p.Groups(ctx, "nobody-here"); !errors.Is(err, gwim.ErrUserNotFound) {
+		if _, err := p.Groups(lookupContext(t), "nobody-here"); !errors.Is(err, gwim.ErrUserNotFound) {
 			t.Errorf("error %v, want ErrUserNotFound", err)
 		}
 	})
 	t.Run("same name, another domain", func(t *testing.T) {
-		if _, err := p.Groups(ctx, `PARTNER\`+f.Users[0].Sam); !errors.Is(err, gwim.ErrUserNotFound) {
+		if _, err := p.Groups(lookupContext(t), `PARTNER\`+f.Users[0].Sam); !errors.Is(err, gwim.ErrUserNotFound) {
 			t.Errorf("error %v, want ErrUserNotFound", err)
 		}
 	})

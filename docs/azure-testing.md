@@ -145,7 +145,9 @@ behind. Azure may create its own free `NetworkWatcherRG`.
 Stopping the VMs is not enough, because the disks and the NAT gateway still
 bill. If a lab is forgotten, `./gwim-it.ps1 reap` deletes every lab whose
 `-Hours` have run out, whoever created it. The
-[GitHub workflow](#running-in-github-actions) runs `reap` every night.
+[GitHub workflow](#running-in-github-actions) runs `reap` every two hours.
+[Interrupted runs](#interrupted-runs) explains how a cancelled run is cleaned
+up.
 
 ## How the test stack works
 
@@ -227,11 +229,25 @@ as each of them.
 |---|---|---|---|
 | `ntlm` | `cli01`, alice | 8080 | [`integration_tests`](../integration_tests) |
 | `kerberos` | `cli01`, alice | 8081 | [`integration_tests`](../integration_tests) |
-| `cert-store` | `cli01`, alice | none | [`internal/cert`](../internal/cert/cert_integration_test.go) |
 | `directory-alice`, `-heavy`, `-erin` | `cli01`, that user | 8443 | [`integration_tests/directory`](../integration_tests/directory) |
 | `multileg-required` | `lnx01`, with alice's ticket | 8443 | [`integration_tests/krb5multileg`](../integration_tests/krb5multileg) |
 | `multileg-when-supported` | `lnx01`, with alice's ticket | 8444 | same |
 | `multileg-off` | `lnx01`, with alice's ticket | 8445 | same |
+
+Every test in these suites talks to the lab. Two kinds of test are left out on
+purpose:
+
+- `krb5multileg`'s offline tests, which check its own encoding and crypto with
+  simulated tokens. `run-linux.sh` lists them in `-test.skip`, and `go.yml`
+  runs them on every push.
+- The certificate store tests in
+  [`internal/cert`](../internal/cert/cert_integration_test.go). They call the
+  real Windows store but need no domain, so `go.yml` runs them on every push.
+  The lab still loads a real certificate from the store: `min-win-server`
+  cannot start without `web01`'s.
+
+[`integration-test-backlog.md`](../integration-test-backlog.md) lists what the
+suites do not cover yet.
 
 A directory suite does two kinds of check. It calls `LDAPProvider` directly for
 every account, including those that cannot log in. Then it logs in to the server
@@ -362,14 +378,38 @@ broken lab look healthy.
 
 ### `down`, `all` and `reap`
 
-- `down` deletes the resource group, checks that it is gone, and removes the
-  local state. Logs in `results/` are kept.
+- `down` cancels the lab's deployment if it is still running, deletes the
+  resource group, waits until it is gone, and removes the local state. Logs in
+  `results/` are kept.
 - `all` is `up`, `test` and `down`. The teardown runs even after a failure.
 - `reap` deletes every lab in the subscription that has outlived its `-Hours`,
-  whoever created it. It is a safety net for forgotten labs, and only acts when
-  it is run. It finds labs by their `purpose=gwim-it` tag, and leaves alone,
-  with a warning, any such group that has no `expires` tag. See
-  [Cost and cleanup](#cost-and-cleanup).
+  whoever created it, the same way `down` does. It is a safety net for
+  forgotten labs, and only acts when it is run. It finds labs by their
+  `purpose=gwim-it` tag, and leaves alone, with a warning, any such group that
+  has no `expires` tag. A group it cannot delete does not stop it from deleting
+  the others. See [Cost and cleanup](#cost-and-cleanup).
+
+### Interrupted runs
+
+Stopping `gwim-it.ps1` part way, with Ctrl+C or by cancelling a GitHub job,
+can leave a lab behind. Three things keep that from lasting:
+
+- **A deployment keeps running in Azure after `az` is stopped**, and may not
+  have created the resource group yet. Deleting only the group could leave a
+  lab that the deployment builds afterwards. So `down` and `reap` first cancel
+  the deployment, which has the same name as the group, and wait for it to
+  stop.
+- **A teardown may already be under way.** `all` deletes the lab in a `finally`
+  block, which runs on Ctrl+C. But a cancelled GitHub step is killed within
+  seconds, long before the deletion finishes. A deletion that was requested
+  keeps going in Azure. `down` sees a group in the `Deleting` state and waits
+  for it instead of deleting it again.
+- **Every lab expires.** The resource group is created with its
+  `purpose=gwim-it` and `expires` tags in one step, so even a half-built lab
+  has them, and `reap` deletes it once it expires.
+
+After an interrupted local run, run `down` with the same `-Name`. Nothing else
+is needed.
 
 ## Running in GitHub Actions
 
@@ -377,10 +417,22 @@ broken lab look healthy.
 has two jobs:
 
 - **test** runs `all` when started by hand (**Actions > Azure integration > Run
-  workflow**), with a lab named after the run. It runs `down` once more at the
-  end in case the job was cancelled, and uploads the logs as an artifact.
-- **reap** runs `reap` every night. It is skipped until the setup below is
+  workflow**), with a lab named after the run, and uploads the logs as an
+  artifact.
+- **reap** runs `reap` every two hours. It is skipped until the setup below is
   done.
+
+The test job is arranged so that a cancelled, stuck or timed-out run still
+deletes its lab:
+
+| Safeguard | What it handles |
+|---|---|
+| `all` has a 90-minute step limit, inside the job's 120 minutes | A hang stops that step, not the whole job, so the cleanup steps still get the remaining time |
+| A second Azure login, then `down` again, both with `if: always()` | A cancelled or timed-out step. The first login cannot be renewed after GitHub's token behind it expires, which a long run may outlast |
+| The lab expires after 3 hours (`-Hours 3`), longer than the job can run | A job whose cleanup steps never ran, for example because its runner was lost. `reap` deletes the lab within two hours after it expires |
+
+A retried run gets a new lab name, so it never cleans up after the attempt
+before it; the steps above and `reap` do that.
 
 The workflow logs in to Azure with OIDC, so no secret is stored in GitHub. Its
 actions are pinned to commits, because the job can create and delete resources
@@ -426,6 +478,8 @@ tests.
 
 ### Rules for tests that run here
 
+- **Test against the lab.** A test that needs no domain, server or directory
+  is a unit test: put it where `go test ./...` runs it on every push.
 - **Do not skip.** Use `t.Fatal` when something the test needs is missing.
 - **Tag the file** `//go:build integration`, or `windows && integration` if it
   imports gwim, so that a plain `go test ./...` ignores it.
@@ -439,9 +493,8 @@ tests.
 | Suite | What to do |
 |---|---|
 | `directory-*` | Add a `Test...` function to `integration_tests/directory`. It runs once for each login user |
-| `multileg-*` | Add a `Test...` function to `integration_tests/krb5multileg`. It runs in all three binding modes |
+| `multileg-*` | Add a `Test...` function to `integration_tests/krb5multileg`, in a file tagged `integration`. It runs in all three binding modes. A test that needs no server belongs in an untagged file instead, and its name goes in the `offline` list in `run-linux.sh` |
 | `ntlm`, `kerberos` | Write the function in `harness_test.go`, then add a `t.Run` line for it to `TestAuthn` in `main_test.go`: in the matching `case`, or above the `switch` for both |
-| `cert-store` | Add a `Test...` function to `cert_integration_test.go`, **and** add its name to the `-test.run` pattern in `run-windows.ps1`. That pattern keeps the package's unit tests out of the suite |
 
 Then run `./gwim-it.ps1 test`.
 
@@ -536,7 +589,7 @@ func TestAnonymousIsChallenged(t *testing.T) {
 **3. Run it.** In `scripts/run-windows.ps1`, add the name to the download list:
 
 ```powershell
-foreach ($exe in 'integration', 'directory', 'cert', 'challenge') { $null = Get-Blob "bin/$exe.test.exe" }
+foreach ($exe in 'integration', 'directory', 'challenge') { $null = Get-Blob "bin/$exe.test.exe" }
 ```
 
 and add the suite to `$suites`:
@@ -603,7 +656,8 @@ For a new server program, make three more changes:
 | `no lab named ... was started from here` | The state file is missing. Use the folder and `-Name` you ran `up` with, or run `down` and `up` again |
 | A suite reports `skipped=1` or more | Usually no Kerberos ticket. The log gives the reason |
 | A suite reports `exit=timeout` | It ran for more than 5 minutes |
-| `up` failed partway | The lab still costs money. Run `down` |
+| `up` failed partway, or was interrupted | The lab still costs money. Run `down`: it also stops a deployment that is still running. See [Interrupted runs](#interrupted-runs) |
+| `... is already being deleted; waiting` | An earlier teardown was interrupted after it asked Azure to delete the group. `down` waits for that deletion to finish |
 | `dc01: WARNING: ... No static IP addresses were found on this computer`, while the forest is created | Expected, and harmless. Each VM's address is fixed on its Azure network interface (in `infra/lab.bicep`), and Azure's DHCP always hands out that address; Windows checks only its own adapter settings, so it cannot tell. Do not set a static address inside Windows: on an Azure VM that can cut it off from the network, and with it Run Command |
 
 **Logs.** Test logs are in `results/<name>/results/`. Server logs stay on

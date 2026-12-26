@@ -167,3 +167,8 @@ Without the tag, or without `-server-url`, `go test ./...` runs only the
 offline tests: SPNEGO encoding checked against gokrb5's decoder, the channel
 binding hash, and the AP-REP and mechListMIC handling against a simulated
 server.
+
+The Azure lab leaves these offline tests out with `-test.skip`, so its counts
+include only tests that talk to a server. A new test that needs no server
+should go in an untagged file and be added to the `offline` list in
+`integration_tests/azure/scripts/run-linux.sh`.

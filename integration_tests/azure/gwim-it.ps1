@@ -138,7 +138,6 @@ function Build-Binaries([string]$Out) {
         @{ os = 'windows'; dir = '.'; out = 'min-win-server.exe'; pkg = './examples/min-win-server'; go = 'build', '-o' }
         @{ os = 'windows'; dir = '.'; out = 'integration.test.exe'; pkg = './integration_tests'; go = $integration }
         @{ os = 'windows'; dir = '.'; out = 'directory.test.exe'; pkg = './integration_tests/directory'; go = $integration }
-        @{ os = 'windows'; dir = '.'; out = 'cert.test.exe'; pkg = './internal/cert'; go = $integration }
         @{ os = 'linux'; dir = 'integration_tests/krb5multileg'; out = 'krb5multileg.test'; pkg = '.'; go = $integration }
     )
     $saved = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
@@ -260,10 +259,39 @@ function Invoke-Test([switch]$Fresh) {
     Step 'All suites passed'
 }
 
+# A deployment keeps running in Azure after az is interrupted, for example when
+# a job is cancelled during "up". Deleting the group under it would not be
+# enough: a deployment that has not yet created the group would create it
+# afterwards, with nothing left to delete it. So stop it first.
+function Stop-LabDeployment([string]$Target) {
+    $done = 'Succeeded', 'Failed', 'Canceled'
+    # Empty when there is no such deployment.
+    $state = & $azCli deployment sub show -n $Target --query properties.provisioningState -o tsv --only-show-errors 2>$null
+    if (-not $state -or $state -in $done) { return }
+    Step "The deployment of $Target is still $state; cancelling it"
+    # It may finish between the check and the cancel, which then fails.
+    & $azCli deployment sub cancel -n $Target --only-show-errors 2>$null
+    $deadline = (Get-Date).AddMinutes(10)
+    while (($state = & $azCli deployment sub show -n $Target --query properties.provisioningState -o tsv --only-show-errors 2>$null) -and
+        $state -notin $done) {
+        # Deleting the group matters more, so go on to that regardless.
+        if ((Get-Date) -gt $deadline) { Write-Warning "the deployment of $Target is still $state"; return }
+        Start-Sleep -Seconds 10
+    }
+}
+
 function Remove-LabGroup([string]$Target) {
+    Stop-LabDeployment $Target
     if ((Az group exists -n $Target) -ne 'true') { Step "$Target does not exist"; return }
-    # Force deletion skips the graceful shutdown nobody needs here.
-    $null = Az group delete -n $Target --yes --force-deletion-types Microsoft.Compute/virtualMachines
+    $state = & $azCli group show -n $Target --query properties.provisioningState -o tsv --only-show-errors 2>$null
+    if ($state -eq 'Deleting') {
+        # An earlier teardown, interrupted, already asked for this.
+        Step "$Target is already being deleted; waiting"
+    } else {
+        # Force deletion skips the graceful shutdown nobody needs here.
+        $null = Az group delete -n $Target --yes --no-wait --force-deletion-types Microsoft.Compute/virtualMachines
+    }
+    $null = Az group wait -n $Target --deleted --interval 15 --timeout 1800
     if ((Az group exists -n $Target) -eq 'true') { throw "$Target still exists" }
     Step "$Target is gone, and everything billable with it"
 }
@@ -279,11 +307,19 @@ function Invoke-Down {
 function Invoke-Reap {
     $groups = Az group list --tag purpose=gwim-it --query '[].{name:name, expires:tags.expires}' -o json | ConvertFrom-Json
     $now = [DateTimeOffset]::UtcNow
+    $failed = @()
     foreach ($g in $groups) {
         # Without the tag nothing says when the lab may go, so leave it to a person.
         if (-not $g.expires) { Write-Warning "$($g.name) has no expires tag; delete it by hand if it is not in use"; continue }
-        if ([DateTimeOffset]$g.expires -lt $now) { Step "$($g.name) has expired"; Remove-LabGroup $g.name }
+        if ([DateTimeOffset]$g.expires -ge $now) { continue }
+        Step "$($g.name) has expired"
+        # One group that will not go must not keep the others.
+        try {
+            Remove-LabGroup $g.name
+            & $azCli deployment sub delete -n $g.name --only-show-errors 2>$null
+        } catch { Write-Warning "$($g.name): $_"; $failed += $g.name }
     }
+    if ($failed) { throw "could not delete $($failed -join ', ')" }
     Step 'Nothing else has expired'
 }
 

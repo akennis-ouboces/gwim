@@ -35,6 +35,11 @@ jobs:
     - name: Vet the integration suites
       run: go vet -tags integration ./...
 
+    # These call the real Windows certificate store but need nothing else, so
+    # they run here rather than in the Azure lab.
+    - name: Test the certificate store integration
+      run: go test -tags integration ./internal/cert/
+
     # A separate module (development-only gokrb5 dependency). Without a
     # -server-url its live tests skip; the offline protocol tests run.
     - name: Test multi-leg Kerberos client helpers

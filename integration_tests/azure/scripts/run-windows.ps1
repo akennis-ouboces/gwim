@@ -2,13 +2,12 @@
 # client on web01 itself would not do: Windows falls back to NTLM on loopback.
 Wait-Until 'the domain trust' { Test-ComputerSecureChannel }
 $null = icacls "$work\logs" /grant 'Users:(OI)(CI)M'
-foreach ($exe in 'integration', 'directory', 'cert') { $null = Get-Blob "bin/$exe.test.exe" }
+foreach ($exe in 'integration', 'directory') { $null = Get-Blob "bin/$exe.test.exe" }
 
 $go = '-test.v -test.count=1'
 $suites = @(
     @{ name = 'ntlm'; user = 'alice'; run = "integration.test.exe $go -server-url https://${webFqdn}:8080/ -auth-mode ntlm" }
     @{ name = 'kerberos'; user = 'alice'; run = "integration.test.exe $go -server-url https://${webFqdn}:8081/ -auth-mode kerberos" }
-    @{ name = 'cert-store'; user = 'alice'; run = "cert.test.exe $go -test.run `"^(TestGetWin32Cert|TestGetCertificateFunc)$`"" }
 )
 foreach ($u in $lab.users | Where-Object login) {
     $suites += @{ name = "directory-$($u.sam)"; user = $u.sam

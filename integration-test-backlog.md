@@ -296,4 +296,6 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 - **Why:** [Interrupted runs](docs/azure-testing.md#interrupted-runs) describes
   how cleanup survives these cases, but only ordinary failures have been
   tried. The second Azure login before teardown can only be shown to matter
-  by a step that outlasts the first login, about an hour.
+  by a step that outlasts the first login, about an hour. Nor is there an
+  easy way to make a cancel fail or hang, so the path where `down` deletes the
+  group, checks the deployment again and fails is reasoned through, not run.

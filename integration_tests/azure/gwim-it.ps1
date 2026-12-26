@@ -269,27 +269,33 @@ function Get-DeploymentState([string]$Target) {
 # A deployment keeps running in Azure after az is interrupted, for example when
 # a job is cancelled during "up". Deleting the group under it would not be
 # enough: a deployment that has not yet created the group would create it
-# afterwards, with nothing left to delete it. So stop it first.
+# afterwards, with nothing left to delete it. So this cancels it and waits.
+# Returns $true only once the deployment is known to have stopped, or to be
+# missing; failed lookups and cancels are retried until the deadline.
 function Stop-LabDeployment([string]$Target) {
     $done = 'Succeeded', 'Failed', 'Canceled'
-    $state = Get-DeploymentState $Target
-    if (-not $state -or $state -in $done) { return }
-    Step "The deployment of $Target is still $state; cancelling it"
-    # It may finish between the check and the cancel, which then fails.
-    & $azCli deployment sub cancel -n $Target --only-show-errors 2>$null
     $deadline = (Get-Date).AddMinutes(10)
-    # The cancel has been asked for, and deleting the group matters more, so
-    # go on to that if this wait runs out or a lookup fails.
-    try {
-        while (($state = Get-DeploymentState $Target) -and $state -notin $done) {
-            if ((Get-Date) -gt $deadline) { Write-Warning "the deployment of $Target is still $state"; return }
-            Start-Sleep -Seconds 10
+    $cancelled = $false
+    while ($true) {
+        try {
+            $state = Get-DeploymentState $Target
+            if (-not $state -or $state -in $done) { return $true }
+            if (-not $cancelled) {
+                Step "The deployment of $Target is still $state; cancelling it"
+                # This fails if it finished meanwhile; the next lookup tells.
+                & $azCli deployment sub cancel -n $Target --only-show-errors
+                $cancelled = -not $LASTEXITCODE
+            }
+        } catch { Write-Warning "could not check the deployment of ${Target}: $_" }
+        if ((Get-Date) -gt $deadline) {
+            Write-Warning "could not confirm that the deployment of $Target stopped"
+            return $false
         }
-    } catch { Write-Warning "could not check the deployment of ${Target}: $_" }
+        Start-Sleep -Seconds 10
+    }
 }
 
-function Remove-LabGroup([string]$Target) {
-    Stop-LabDeployment $Target
+function Remove-Group([string]$Target) {
     if ((Az group exists -n $Target) -ne 'true') { Step "$Target does not exist"; return }
     $state = & $azCli group show -n $Target --query properties.provisioningState -o tsv --only-show-errors 2>$null
     if ($state -eq 'Deleting') {
@@ -301,6 +307,22 @@ function Remove-LabGroup([string]$Target) {
     }
     $null = Az group wait -n $Target --deleted --interval 15 --timeout 1800
     if ((Az group exists -n $Target) -eq 'true') { throw "$Target still exists" }
+}
+
+# The group is deleted even when the deployment could not be stopped, because
+# that is what ends the cost. Deleting it usually makes the deployment fail,
+# so it is checked again; if it still may be running, this throws, as it could
+# build the group again. Such a group has its expires tag, so reap deletes it.
+function Remove-LabGroup([string]$Target) {
+    $stopped = Stop-LabDeployment $Target
+    Remove-Group $Target
+    if (-not $stopped) {
+        if (-not (Stop-LabDeployment $Target)) {
+            throw "the deployment of $Target may still be running and create the group again; run down again later"
+        }
+        # It may have built the group again before it stopped.
+        Remove-Group $Target
+    }
     Step "$Target is gone, and everything billable with it"
 }
 

@@ -398,7 +398,9 @@ can leave a lab behind. Three things keep that from lasting:
   have created the resource group yet. Deleting only the group could leave a
   lab that the deployment builds afterwards. So `down` and `reap` first cancel
   the deployment, which has the same name as the group, and wait for it to
-  stop.
+  stop. If Azure can't be asked about the deployment, they stop with an error
+  rather than take it as missing. `reap` goes on to the next lab and reports
+  the failure at the end.
 - **A teardown may already be under way.** `all` deletes the lab in a `finally`
   block, which runs on Ctrl+C. But a cancelled GitHub step is killed within
   seconds, long before the deletion finishes. A deletion that was requested

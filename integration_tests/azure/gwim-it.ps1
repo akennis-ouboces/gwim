@@ -259,25 +259,33 @@ function Invoke-Test([switch]$Fresh) {
     Step 'All suites passed'
 }
 
+# Empty when there is no such deployment. Listing, rather than "show", keeps
+# that case apart from a failed lookup, which throws.
+function Get-DeploymentState([string]$Target) {
+    Az deployment sub list --query "[?name=='$Target'].properties.provisioningState" -o tsv |
+        Select-Object -First 1
+}
+
 # A deployment keeps running in Azure after az is interrupted, for example when
 # a job is cancelled during "up". Deleting the group under it would not be
 # enough: a deployment that has not yet created the group would create it
 # afterwards, with nothing left to delete it. So stop it first.
 function Stop-LabDeployment([string]$Target) {
     $done = 'Succeeded', 'Failed', 'Canceled'
-    # Empty when there is no such deployment.
-    $state = & $azCli deployment sub show -n $Target --query properties.provisioningState -o tsv --only-show-errors 2>$null
+    $state = Get-DeploymentState $Target
     if (-not $state -or $state -in $done) { return }
     Step "The deployment of $Target is still $state; cancelling it"
     # It may finish between the check and the cancel, which then fails.
     & $azCli deployment sub cancel -n $Target --only-show-errors 2>$null
     $deadline = (Get-Date).AddMinutes(10)
-    while (($state = & $azCli deployment sub show -n $Target --query properties.provisioningState -o tsv --only-show-errors 2>$null) -and
-        $state -notin $done) {
-        # Deleting the group matters more, so go on to that regardless.
-        if ((Get-Date) -gt $deadline) { Write-Warning "the deployment of $Target is still $state"; return }
-        Start-Sleep -Seconds 10
-    }
+    # The cancel has been asked for, and deleting the group matters more, so
+    # go on to that if this wait runs out or a lookup fails.
+    try {
+        while (($state = Get-DeploymentState $Target) -and $state -notin $done) {
+            if ((Get-Date) -gt $deadline) { Write-Warning "the deployment of $Target is still $state"; return }
+            Start-Sleep -Seconds 10
+        }
+    } catch { Write-Warning "could not check the deployment of ${Target}: $_" }
 }
 
 function Remove-LabGroup([string]$Target) {
